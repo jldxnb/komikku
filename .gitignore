@@ -6,6 +6,14 @@ build
 # KMK -->
 # Output folder of the KMK Test Build workflow.
 /dist
+# Local-only material: signing keys, built APKs, samples, release logs, scratch.
+/.local/
+# Signing keys and credentials must never be committed.
+*.p12
+*.keystore
+*.b64
+/app/src/main/assets/client_secrets.json
+/app/src/main/assets/google-services.json
 # KMK <--
 
 # IDE files
