@@ -223,6 +223,7 @@ jobs:
           patch_count_after=$(git rev-list --count "$tag"..HEAD)
           if [ "$patch_count_before" != "$patch_count_after" ]; then
             echo "::error::rebase 后补丁数量不一致（原始 $patch_count_before，重放 $patch_count_after）：可能有提交被丢弃，拒绝发布。"
+            echo "::error::也可能是上游已经吸收了某个补丁，rebase 把它当作空提交自动跳过；请本地 rebase 确认后在 personal 里清理对应补丁。"
             exit 1
           fi
 
@@ -333,6 +334,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.target.outputs.tag }}"
+          release_tag="${{ steps.target.outputs.release_tag }}"
           built_sha="${{ steps.rebase.outputs.sha }}"
           short_sha="${{ steps.rebase.outputs.short_sha }}"
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
@@ -360,7 +362,12 @@ jobs:
             echo "$badging" | grep -E '^package:|^native-code' || true
 
             # 1) APK 内嵌的 COMMIT_SHA 必须等于本次实际构建的 commit，确保 tag/commit/APK 三者一致。
-            if ! unzip -p "$apk" 'classes*.dex' | grep -aFq "$short_sha"; then
+            # 不要用 `unzip -p | grep -q`：在 `set -o pipefail` 下 grep 命中后提前退出会给 unzip 发 SIGPIPE，
+            # 整条管道返回 141，合法构建会被误判失败。先解出 DEX 再对文件 grep。
+            dex_dir="$RUNNER_TEMP/verify-dex"
+            rm -rf "$dex_dir" && mkdir -p "$dex_dir"
+            unzip -q -o "$apk" 'classes*.dex' -d "$dex_dir"
+            if ! grep -aFq "$short_sha" "$dex_dir"/classes*.dex; then
               echo "::error::$apk 的 DEX 内没有 COMMIT_SHA=$short_sha：APK 不是由 commit $built_sha 构建的"
               exit 1
             fi
@@ -387,7 +394,7 @@ jobs:
             echo "| Upstream tag | \`$tag\` |"
             echo "| Patch base | \`${{ steps.target.outputs.base }}\` |"
             echo "| Built commit | \`$built_sha\`（\`$short_sha\`）|"
-            echo "| Build branch | \`build/$tag\` |"
+            echo "| Build branch | \`build/$release_tag\` |"
             echo "| Signed with | KMK 自有密钥（SHA-256 \`262628ce…\`）|"
             echo ""
             echo "Build: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -399,16 +406,16 @@ jobs:
 
           cat dist/release-notes.md
 
-      # 把本次 rebase 的结果推回仓库，让 build/<tag> 分支和发布 tag 指向"真正被构建的那份代码"。
+      # 把本次 rebase 的结果推回仓库，让 build/<release_tag> 分支和发布 tag 指向"真正被构建的那份代码"。
       # GITHUB_TOKEN 没有推送 .github/workflows/** 的权限，所以这里用 SYNC_TOKEN；
-      # 推到 build/<tag> 而不是 personal：personal 是开发分支，而且 build/* 没有 workflow 监听，
-      # 不会连带触发其它流程。
+      # 推到 build/<release_tag> 而不是 personal：personal 是开发分支，而且 build/* 没有 workflow 监听，
+      # 不会连带触发其它流程。分支名按 release_tag 区分，避免 hotfix/测试构建覆盖正式版的 build 分支。
       - name: Push the rebased result to a build branch
         if: steps.target.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          tag="${{ steps.target.outputs.tag }}"
-          branch="build/$tag"
+          release_tag="${{ steps.target.outputs.release_tag }}"
+          branch="build/$release_tag"
           built_sha="${{ steps.rebase.outputs.sha }}"
           git push --force origin "HEAD:refs/heads/$branch"
           remote_sha=$(git ls-remote --refs origin "refs/heads/$branch" | awk '{print $1}' | head -n 1)
@@ -454,7 +461,7 @@ jobs:
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           tag_name: ${{ steps.target.outputs.release_tag }}
-          name: Komikku ${{ steps.target.outputs.tag }} + KMK patches
+          name: Komikku ${{ steps.target.outputs.tag }} + KMK patches (${{ steps.target.outputs.release_tag }})
           # tag 已在上一步强制指向构建 commit；这里再传 sha 供 tag 缺失时兜底。
           target_commitish: ${{ steps.rebase.outputs.sha }}
           body_path: dist/release-notes.md
@@ -525,7 +532,7 @@ jobs:
         if: steps.target.outputs.skip != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: komikku-kmk-${{ steps.target.outputs.tag }}
+          name: komikku-${{ steps.target.outputs.release_tag }}
           path: |
             dist/*.apk
             dist/*.zip
@@ -561,7 +568,7 @@ jobs:
           ):
               paths += glob.glob(pattern)
 
-          lines = []
+          failed_tests = []
           for path in sorted(set(paths)):
               try:
                   root = ET.parse(path).getroot()
@@ -570,9 +577,9 @@ jobs:
               for case in root.iter('testcase'):
                   for problem in list(case.findall('failure')) + list(case.findall('error')):
                       message = (problem.get('message') or '').replace('\n', ' ')[:400]
-                      lines.append(f"- `{case.get('classname')}.{case.get('name')}` — {message}")
+                      failed_tests.append(f"- `{case.get('classname')}.{case.get('name')}` — {message}")
 
-          # 2) 失败步骤日志：只展示失败日志；没有失败标记时按修改时间取最新的日志。
+          # 2) 失败步骤日志：只有命中失败标记的日志才贴；都没有标记时才按修改时间取最新日志兜底。
           logs = sorted(glob.glob(os.path.join(temp, '*.log')), key=os.path.getmtime, reverse=True)
           snippets = []
           markers = ('FAILURE:', 'What went wrong', 'Build failed', 'error:', 'Exception')
@@ -581,12 +588,10 @@ jobs:
                   text = open(log, errors='replace').read()
               except OSError:
                   continue
-              lines = text.splitlines()
-              start = next((i for i, line in enumerate(lines) if any(m in line for m in markers)), None)
-              if start is None and len(lines) > 120:
-                  start = len(lines) - 120
+              log_lines = text.splitlines()
+              start = next((i for i, line in enumerate(log_lines) if any(m in line for m in markers)), None)
               if start is not None:
-                  tail = lines[max(0, start - 5): start + 120]
+                  tail = log_lines[max(0, start - 5): start + 120]
                   snippets.append(f"#### {os.path.basename(log)}（失败步骤日志）\n```\n" + '\n'.join(tail) + '\n```')
           if not snippets:
               for log in logs[:2]:
@@ -597,8 +602,8 @@ jobs:
                   snippets.append(f"#### {os.path.basename(log)}\n```\n" + '\n'.join(tail) + '\n```')
 
           body_parts = []
-          if lines:
-              body_parts.append('### 失败的测试用例\n' + '\n'.join(lines[:80]))
+          if failed_tests:
+              body_parts.append('### 失败的测试用例\n' + '\n'.join(failed_tests[:80]))
           if snippets:
               body_parts.append('\n\n'.join(snippets))
           body = '\n\n'.join(body_parts) if body_parts else '（既没有失败用例，也没有日志文件，见 Actions 页面）'
@@ -615,9 +620,9 @@ jobs:
           fi
 
           # 用 curl 而不是 gh（避免 runner 上没有 gh），把 markdown 包成 JSON 提交
-          python3 -c 'import json,sys;open("payload.json","w").write(json.dumps({"body": open(sys.argv[1]).read()}))' "$report"
+          python3 -c 'import json,sys;open(sys.argv[2],"w").write(json.dumps({"body": open(sys.argv[1]).read()}))' "$report" "$RUNNER_TEMP/payload.json"
           curl -sS -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/${{ github.repository }}/commits/$GITHUB_SHA/comments" \
-            --data-binary @payload.json -o /dev/null -w 'commit comment HTTP %{http_code}\n'
+            --data-binary "@$RUNNER_TEMP/payload.json" -o /dev/null -w 'commit comment HTTP %{http_code}\n'
