@@ -32,10 +32,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "${SYNC_TOKEN_MISSING:-}" ] && [ -z "$(git config --get credential.helper || true)" ]; then
-            echo "::warning::没有可用的凭据，推送可能失败"
-          fi
-
           git config user.name "kmk-token-check"
           git config user.email "kmk-token-check@users.noreply.github.com"
 
@@ -44,9 +40,14 @@ jobs:
           git add .github/workflows/kmk-release.yml
           git commit -m "chore: token check (requires workflows permission)"
 
-          if git push --force origin build/token-test; then
-            echo "✅ SYNC_TOKEN 可以推送包含 workflow 文件改动的提交"
-          else
+          if ! git push --force origin build/token-test; then
             echo "::error::SYNC_TOKEN 推送失败：请确认它具备 workflow 权限（fine-grained: Workflows = Read and write；classic: 勾选 workflow）"
             exit 1
           fi
+          echo "✅ SYNC_TOKEN 可以推送包含 workflow 文件改动的提交"
+
+      # 清理临时分支（尽力而为：删除失败不影响上面的结论）
+      - name: Clean up the scratch branch
+        if: always()
+        continue-on-error: true
+        run: git push origin --delete build/token-test

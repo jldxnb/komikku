@@ -13,6 +13,8 @@ Usage:
     GITHUB_TOKEN=... python set-gh-secret.py <owner/repo> NAME=value [NAME=value ...]
     GITHUB_TOKEN=... python set-gh-secret.py <owner/repo> NAME=@path/to/file
 
+Binary key files (.p12/.pfx/.jks/.keystore) are stored base64-encoded, matching how
+kmk-release.yml decodes KMK_KEYSTORE_BASE64 with `base64 -d`. Text files are stored as-is.
 Re-running with the same name overwrites the secret, which is what makes rotation easy.
 """
 
@@ -39,7 +41,11 @@ def api(method: str, url: str, token: str, payload: dict | None = None) -> tuple
         req.add_header("Content-Type", "application/json")
 
     proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy}))
+    # No proxy configured: do not build a ProxyHandler with None, that is rejected by some
+    # urllib versions and breaks the upload on machines without a proxy.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": proxy}) if proxy else urllib.request.ProxyHandler(),
+    )
     try:
         with opener.open(req, timeout=45) as resp:
             body = resp.read()
@@ -73,9 +79,13 @@ def main() -> None:
 
         if raw.startswith("@"):
             path = Path(raw[1:])
-            value = path.read_bytes() if path.suffix == ".p12" else path.read_text().strip()
-            kind = "binary"
-            if path.suffix != ".p12":
+            # kmk-release.yml 按 `base64 -d` 解码 keystore secret；这里必须对应地存 base64 文本，
+            # 否则 GitHub Actions 里解出来的是一堆非法密文，签名步骤会直接失败。
+            if path.suffix.lower() in {".p12", ".pfx", ".jks", ".keystore"}:
+                value = base64.b64encode(path.read_bytes()).decode()
+                kind = "base64(binary)"
+            else:
+                value = path.read_text().strip()
                 kind = "text"
         else:
             value = raw
