@@ -7,11 +7,20 @@ name: KMK Release
 #
 # 触发：
 #   * schedule          每天检查上游有没有新的 v* 发布 tag
-#   * workflow_dispatch 手动，可指定 tag；force=true 时即使已发布也重新构建
+#   * workflow_dispatch 手动，可指定 tag / 测试用发布 tag；见 inputs 说明
 #   * push(personal)    只在本文件变化时跑，用来验证流水线本身
 #
 # 上游发新版时：把 personal 上的补丁 rebase 到新 tag，然后构建、签名、发布。
 # 冲突时任务失败（不自动乱解），按 docs/自维护发布手册.md 在本地处理。
+#
+# 发布一致性约定（P0，见 2026-12 审查）：
+#   1. git tag `kmk-<上游 tag>` 必须指向**本次实际构建的 commit**。发布前用
+#      `git tag -f` 强制指向构建 commit 并推送，发布后再校验远端 tag。
+#   2. 已发布的 release 绝不被覆盖：release 已存在时，定时/手动运行直接跳过；
+#      force=true 会被拒绝（正式 tag 与测试 tag 一视同仁），必须先人工删除 release 与 tag；
+#      指定了尚未发布过的 release_tag 的测试构建一律标为 prerelease。
+#   3. APK 内嵌的 BuildConfig.COMMIT_SHA 必须等于本次构建 commit，versionName 必须等于
+#      上游 tag 的版本号（v* tag），否则发布前直接失败。
 
 on:
   schedule:
@@ -23,11 +32,11 @@ on:
         required: false
         default: ''
       force:
-        description: '即使该版本已经发布过也重新构建'
+        description: '（测试用）即使该上游版本已发布，也按 release_tag 再构建一个 prerelease；release_tag 必须尚未发布过，已发布的 release 一律不被覆盖'
         type: boolean
         default: false
       release_tag:
-        description: '（测试用）覆盖发布 tag，例如 kmk-v1.14.2；留空 = kmk-<上游 tag>'
+        description: '（测试用）覆盖发布 tag，例如 kmk-v1.14.2-test；留空 = kmk-<上游 tag>。非默认 tag 一律发布为 prerelease'
         required: false
         default: ''
   push:
@@ -47,6 +56,7 @@ jobs:
   build:
     name: Build and sign
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - name: Checkout personal
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -74,14 +84,22 @@ jobs:
 
       - name: Resolve the tag to build
         id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
           tag="${{ inputs.tag }}"
+          # GitHub API 认证头：token 为空时匿名访问（本地调试/降级用），避免发出空的 Bearer 头。
+          auth=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer $GH_TOKEN")
+          fi
           if [ -z "$tag" ]; then
             # 优先用 GitHub 的 latest release（自动排除预发布版本），失败再退回按版本号排序。
             tag=$(curl -fsSL \
               -H 'Accept: application/vnd.github+json' \
+              "${auth[@]}" \
               -H 'User-Agent: kmk-release' \
               https://api.github.com/repos/komikku-app/komikku/releases/latest \
               | python3 -c 'import sys,json;print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)
@@ -104,34 +122,68 @@ jobs:
           # 补丁的基座：personal 与目标 tag 的最近公共祖先。
           base=$(git merge-base personal "$tag")
 
-          # 发布用 tag：默认 kmk-<上游 tag>，测试时可覆盖
+          # 发布用 tag：默认 kmk-<上游 tag>，测试时可覆盖。
+          default_release_tag="kmk-$tag"
           release_tag="${{ inputs.release_tag }}"
           if [ -z "$release_tag" ]; then
-            release_tag="kmk-$tag"
+            release_tag="$default_release_tag"
           fi
 
-          # 已经发布过就不再重复发布（force=true 可覆盖）。
-          released=true
-          if [ -z "$(git ls-remote --tags origin "refs/tags/$release_tag")" ]; then
-            released=false
-          fi
-          skip=$released
-          if [ "${{ inputs.force }}" = "true" ]; then
-            skip=false
+          # 用 GitHub API 判断 release 是否已存在（而不是只看 git tag）。
+          # 只看 tag 会把「tag 已推送、release 创建失败」的中间态误判成已发布，从而永久跳过。
+          release_http=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' \
+            "${auth[@]}" \
+            -H 'User-Agent: kmk-release' \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$release_tag")
+          case "$release_http" in
+            200) release_exists=true ;;
+            404) release_exists=false ;;
+            *)
+              echo "::error::无法确认 $release_tag 的 release 状态（HTTP $release_http），拒绝在状态不明时继续"
+              exit 1
+              ;;
+          esac
+
+          # 非默认 release_tag 视为测试构建，一律 prerelease。
+          prerelease=false
+          if [ "$release_tag" != "$default_release_tag" ]; then
+            prerelease=true
           fi
 
-          echo "tag=$tag"                 >> "$GITHUB_OUTPUT"
-          echo "base=$base"               >> "$GITHUB_OUTPUT"
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "released=$released" >> "$GITHUB_OUTPUT"
-          echo "skip=$skip"         >> "$GITHUB_OUTPUT"
-          echo "基座 $base，目标 $tag，已发布过=$released，跳过=$skip"
+          # 已发布的 release 绝不被覆盖（无论是正式 tag 还是测试 tag）：
+          #   - 未 force：跳过；
+          #   - force：拒绝。确需重建时先人工删除对应 release 与 git tag，或换一个尚未发布过的 release_tag。
+          skip=false
+          if [ "$release_exists" = "true" ]; then
+            if [ "${{ inputs.force }}" != "true" ]; then
+              skip=true
+            else
+              echo "::error::拒绝覆盖已发布的 release $release_tag（已存在的正式/测试 release 都不会被原地覆盖）。"
+              echo "::error::如确需重建：请先在 GitHub 上删除该 release 及对应 git tag，再重新运行；或传入一个尚未发布过的 release_tag（会发布为 prerelease）。"
+              exit 1
+            fi
+          fi
+
+          tag_remote_sha=$(git ls-remote --refs origin "refs/tags/$release_tag" | awk '{print $1}' | head -n 1 || true)
+          if [ -n "$tag_remote_sha" ] && [ "$release_exists" = "true" ]; then
+            echo "::notice::已存在 release $release_tag，其 tag 当前指向 $tag_remote_sha"
+          fi
+
+          echo "tag=$tag"                             >> "$GITHUB_OUTPUT"
+          echo "base=$base"                           >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag"             >> "$GITHUB_OUTPUT"
+          echo "release_exists=$release_exists"       >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease"               >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"                           >> "$GITHUB_OUTPUT"
+          echo "基座 $base，目标 $tag，发布 tag $release_tag（release 已存在=$release_exists，prerelease=$prerelease，跳过=$skip）"
 
       - name: Already released
         if: steps.target.outputs.skip == 'true'
         run: echo "${{ steps.target.outputs.release_tag }} 已经发布过，本次跳过。"
 
       - name: Rebase the patches onto the upstream tag
+        id: rebase
         if: steps.target.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -140,6 +192,9 @@ jobs:
 
           git config user.name "kmk-release-bot"
           git config user.email "kmk-release-bot@users.noreply.github.com"
+
+          # rebase 前后补丁数量必须一致：rebase 成功但提交被静默丢弃也是不可接受的。
+          patch_count_before=$(git rev-list --count "$base"..personal)
 
           if ! git rebase --onto "$tag" "$base" personal; then
             # README.md 是本仓库完全自有的文件（见其顶部注释）：
@@ -165,12 +220,26 @@ jobs:
             done
           fi
 
-          echo "=== 本次构建的内容 ==="
+          patch_count_after=$(git rev-list --count "$tag"..HEAD)
+          if [ "$patch_count_before" != "$patch_count_after" ]; then
+            echo "::error::rebase 后补丁数量不一致（原始 $patch_count_before，重放 $patch_count_after）：可能有提交被丢弃，拒绝发布。"
+            exit 1
+          fi
+
+          built_sha=$(git rev-parse HEAD)
+          built_short_sha=$(git rev-parse --short HEAD)
+          echo "sha=$built_sha"             >> "$GITHUB_OUTPUT"
+          echo "short_sha=$built_short_sha" >> "$GITHUB_OUTPUT"
+
+          echo "=== 本次构建的内容（共 $patch_count_after 个补丁）==="
           git log --oneline "$tag"..HEAD
+          echo "本次构建 commit：$built_sha（$built_short_sha）"
 
       - name: Check formatting
         if: steps.target.outputs.skip != 'true'
-        run: ./gradlew spotlessCheck
+        run: |
+          set -o pipefail
+          ./gradlew spotlessCheck --console=plain 2>&1 | tee "$RUNNER_TEMP/spotless.log"
 
       - name: Unit tests
         if: steps.target.outputs.skip != 'true'
@@ -178,7 +247,8 @@ jobs:
           set -o pipefail
           # JitPack 按需构建，偶发解析失败，重试几次
           for attempt in 1 2 3; do
-            if ./gradlew :core:archive:testDebugUnitTest :core:common:testDebugUnitTest --console=plain 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"; then
+            { echo "=== unit tests, attempt $attempt ==="; } >> "$RUNNER_TEMP/unit-tests.log"
+            if ./gradlew :core:archive:testDebugUnitTest :core:common:testDebugUnitTest --console=plain 2>&1 | tee -a "$RUNNER_TEMP/unit-tests.log"; then
               exit 0
             fi
             echo "::warning::单元测试第 $attempt 次失败，重试"
@@ -190,9 +260,12 @@ jobs:
       - name: Build release APKs
         if: steps.target.outputs.skip != 'true'
         run: |
-          set -euo pipefail
+          set -o pipefail
           for attempt in 1 2 3; do
-            if ./gradlew :app:assembleRelease -Penable-updater --console=plain; then exit 0; fi
+            { echo "=== assembleRelease, attempt $attempt ==="; } >> "$RUNNER_TEMP/build-release.log"
+            if ./gradlew :app:assembleRelease -Penable-updater --console=plain 2>&1 | tee -a "$RUNNER_TEMP/build-release.log"; then
+              exit 0
+            fi
             echo "::warning::assembleRelease 第 $attempt 次失败，重试"
             sleep 20
           done
@@ -234,7 +307,10 @@ jobs:
           mkdir -p dist
           for abi in universal arm64-v8a armeabi-v7a; do
             src="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
-            [ -f "$src" ] || continue
+            if [ ! -f "$src" ]; then
+              echo "::error::缺少 $abi 的未签名 APK（$src），拒绝发布不完整的产物"
+              exit 1
+            fi
             aligned="$RUNNER_TEMP/app-$abi-aligned.apk"
             out="dist/Komikku-$abi-$tag.apk"
             "$build_tools/zipalign" -p -f 4 "$src" "$aligned"
@@ -257,19 +333,49 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.target.outputs.tag }}"
+          built_sha="${{ steps.rebase.outputs.sha }}"
+          short_sha="${{ steps.rebase.outputs.short_sha }}"
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           build_tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -n 1)
 
-          expected="262628ce53503ff92a5e81baab60e2d91b8ab6da066f0e1b56ee0d3b6c35fca9"
+          # 三个 ABI 缺一不可，避免 assembleRelease 静默少产出时发布残缺版本。
+          for abi in universal arm64-v8a armeabi-v7a; do
+            [ -f "dist/Komikku-$abi-$tag.apk" ] || {
+              echo "::error::缺少 ABI=$abi 的已签名 APK，拒绝发布"
+              exit 1
+            }
+          done
+
+          expected_cert="262628ce53503ff92a5e81baab60e2d91b8ab6da066f0e1b56ee0d3b6c35fca9"
           for apk in dist/*.apk; do
             echo "=== $apk ==="
             certs=$("$build_tools/apksigner" verify --print-certs "$apk")
             echo "$certs"
-            if ! grep -q "$expected" <<< "$certs"; then
-              echo "::error::$apk 的签名证书不是预期的 KMK 密钥（$expected）"
+            if ! grep -q "$expected_cert" <<< "$certs"; then
+              echo "::error::$apk 的签名证书不是预期的 KMK 密钥（$expected_cert）"
               exit 1
             fi
-            "$build_tools/aapt2" dump badging "$apk" | grep -E '^package:|^native-code' || true
+
+            badging=$("$build_tools/aapt2" dump badging "$apk")
+            echo "$badging" | grep -E '^package:|^native-code' || true
+
+            # 1) APK 内嵌的 COMMIT_SHA 必须等于本次实际构建的 commit，确保 tag/commit/APK 三者一致。
+            if ! unzip -p "$apk" 'classes*.dex' | grep -aFq "$short_sha"; then
+              echo "::error::$apk 的 DEX 内没有 COMMIT_SHA=$short_sha：APK 不是由 commit $built_sha 构建的"
+              exit 1
+            fi
+            echo "  OK  内嵌 COMMIT_SHA=$short_sha"
+
+            # 2) versionName 必须与上游 v* tag 的版本号一致。
+            if [[ "$tag" =~ ^v[0-9] ]]; then
+              expected_version="${tag#v}"
+              if ! grep -q "versionName='$expected_version'" <<< "$badging"; then
+                echo "::error::$apk 的 versionName 与上游 tag 不符（期望 $expected_version）"
+                exit 1
+              fi
+              echo "  OK  versionName=$expected_version"
+            fi
+
             echo "dex: $(unzip -l "$apk" | grep -c 'classes.*\.dex' || true)"
           done
 
@@ -280,8 +386,9 @@ jobs:
             echo "|---|---|"
             echo "| Upstream tag | \`$tag\` |"
             echo "| Patch base | \`${{ steps.target.outputs.base }}\` |"
+            echo "| Built commit | \`$built_sha\`（\`$short_sha\`）|"
+            echo "| Build branch | \`build/$tag\` |"
             echo "| Signed with | KMK 自有密钥（SHA-256 \`262628ce…\`）|"
-            echo "| Build branch | \`build/$tag\`（\`$(git rev-parse --short HEAD)\`）|"
             echo ""
             echo "Build: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo ""
@@ -292,19 +399,42 @@ jobs:
 
           cat dist/release-notes.md
 
-      # 把本次 rebase 的结果推回仓库，让发布用的 tag 指向"真正被构建的那份代码"。
+      # 把本次 rebase 的结果推回仓库，让 build/<tag> 分支和发布 tag 指向"真正被构建的那份代码"。
       # GITHUB_TOKEN 没有推送 .github/workflows/** 的权限，所以这里用 SYNC_TOKEN；
       # 推到 build/<tag> 而不是 personal：personal 是开发分支，而且 build/* 没有 workflow 监听，
-      # 不会连带触发其它流程。重建同一个版本时会 force 覆盖这个分支。
+      # 不会连带触发其它流程。
       - name: Push the rebased result to a build branch
         if: steps.target.outputs.skip != 'true'
         run: |
           set -euo pipefail
           tag="${{ steps.target.outputs.tag }}"
           branch="build/$tag"
+          built_sha="${{ steps.rebase.outputs.sha }}"
           git push --force origin "HEAD:refs/heads/$branch"
-          echo "已推送 $branch → $(git rev-parse --short HEAD)"
-          echo "验证：远端分支 $(git ls-remote origin "refs/heads/$branch")"
+          remote_sha=$(git ls-remote --refs origin "refs/heads/$branch" | awk '{print $1}' | head -n 1)
+          if [ "$remote_sha" != "$built_sha" ]; then
+            echo "::error::$branch 远端指向 $remote_sha，与本次构建 commit $built_sha 不一致"
+            exit 1
+          fi
+          echo "已推送 $branch → $built_sha"
+
+      # 发布 tag 在发布前就强制指向构建 commit。softprops/action-gh-release 在 tag 已存在时
+      # 会直接使用已有 tag、忽略 target_commitish —— 这正是历史版本 tag 与 APK 不一致的根因。
+      # 该步骤只在 release 不存在时执行（已发布版本已在 Resolve 步骤跳过或拒绝）。
+      - name: Point the release tag at the built commit
+        if: steps.target.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          release_tag="${{ steps.target.outputs.release_tag }}"
+          built_sha="${{ steps.rebase.outputs.sha }}"
+          git tag -f "$release_tag" "$built_sha"
+          git push --force origin "refs/tags/$release_tag"
+          remote_sha=$(git ls-remote --refs origin "refs/tags/$release_tag" | awk '{print $1}' | head -n 1)
+          if [ "$remote_sha" != "$built_sha" ]; then
+            echo "::error::发布 tag $release_tag 远端指向 $remote_sha，与构建 commit $built_sha 不一致"
+            exit 1
+          fi
+          echo "发布 tag $release_tag → $built_sha"
 
       # 主存储仍是 personal 分支上的提交；这里额外附一份"搬运/备份格式"的补丁包，
       # 方便跨机器复用、离线备份，或将来迁移成 patch-only 仓库。
@@ -325,14 +455,71 @@ jobs:
         with:
           tag_name: ${{ steps.target.outputs.release_tag }}
           name: Komikku ${{ steps.target.outputs.tag }} + KMK patches
-          # tag 指向本次 rebase 后推上去的构建分支（真正被构建的代码）
-          target_commitish: build/${{ steps.target.outputs.tag }}
+          # tag 已在上一步强制指向构建 commit；这里再传 sha 供 tag 缺失时兜底。
+          target_commitish: ${{ steps.rebase.outputs.sha }}
           body_path: dist/release-notes.md
           files: |
             dist/*.apk
             dist/*.zip
-          prerelease: false
+          prerelease: ${{ steps.target.outputs.prerelease }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the published release
+        if: steps.target.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release_tag="${{ steps.target.outputs.release_tag }}"
+          tag="${{ steps.target.outputs.tag }}"
+          built_sha="${{ steps.rebase.outputs.sha }}"
+          expected_prerelease="${{ steps.target.outputs.prerelease }}"
+
+          remote_sha=$(git ls-remote --refs origin "refs/tags/$release_tag" | awk '{print $1}' | head -n 1)
+          if [ "$remote_sha" != "$built_sha" ]; then
+            echo "::error::发布后校验失败：tag $release_tag 指向 $remote_sha，构建 commit 是 $built_sha"
+            exit 1
+          fi
+
+          auth=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer $GH_TOKEN")
+          fi
+          curl -fsSL \
+            -H 'Accept: application/vnd.github+json' \
+            "${auth[@]}" \
+            -H 'User-Agent: kmk-release' \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$release_tag" \
+            -o "$RUNNER_TEMP/release.json"
+
+          python3 - "$RUNNER_TEMP/release.json" "$release_tag" "$tag" "$expected_prerelease" <<'PY'
+          import json
+          import sys
+
+          path, release_tag, upstream_tag, expected_prerelease = sys.argv[1:5]
+          release = json.load(open(path, encoding='utf-8'))
+          names = {asset['name'] for asset in release.get('assets', [])}
+          required = {
+              f'Komikku-universal-{upstream_tag}.apk',
+              f'Komikku-arm64-v8a-{upstream_tag}.apk',
+              f'Komikku-armeabi-v7a-{upstream_tag}.apk',
+              f'Komikku-patches-{upstream_tag}.zip',
+          }
+          problems = []
+          if release.get('tag_name') != release_tag:
+              problems.append(f"release tag 为 {release.get('tag_name')}，期望 {release_tag}")
+          if release.get('draft'):
+              problems.append('release 仍是 draft')
+          if bool(release.get('prerelease')) != (expected_prerelease == 'true'):
+              problems.append(f"prerelease={release.get('prerelease')}，期望 {expected_prerelease}")
+          missing = required - names
+          if missing:
+              problems.append(f'缺少资产：{sorted(missing)}')
+          if problems:
+              print('::error::发布后校验失败：' + '；'.join(problems))
+              sys.exit(1)
+          print(f"发布校验通过：{release_tag}，资产 {len(names)} 个，commit {release.get('target_commitish')}")
+          PY
 
       - name: Upload workflow artifacts
         if: steps.target.outputs.skip != 'true'
@@ -344,9 +531,11 @@ jobs:
             dist/*.zip
           if-no-files-found: error
           retention-days: 90
-      # 失败时把挂掉的测试用例名贴成 commit 评论：任何人都能匿名读到，
-      # 这样排查 CI 失败不需要 token/登录。
-      - name: Report failing tests as a commit comment
+
+      # 失败时把真正的失败日志贴成 commit 评论 + job summary：任何人都能匿名读到，
+      # 排查 CI 失败不需要 token/登录。日志按步骤分别 tee 到文件，优先展示失败的那份，
+      # 避免以前"构建失败却贴出 BUILD SUCCESSFUL 的单测日志"的误导。
+      - name: Report the failure
         if: failure()
         # 诊断是尽力而为：它自己失败不能掩盖真正的失败原因
         continue-on-error: true
@@ -356,8 +545,14 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/failing-tests.md"
           python3 - "$report" <<'PY'
-          import glob, sys, xml.etree.ElementTree as ET
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
 
+          temp = os.environ.get('RUNNER_TEMP', '/tmp')
+
+          # 1) 单测失败用例（如果失败发生在测试阶段）
           paths = []
           for pattern in (
               'build/test-results/*/*.xml',
@@ -377,21 +572,47 @@ jobs:
                       message = (problem.get('message') or '').replace('\n', ' ')[:400]
                       lines.append(f"- `{case.get('classname')}.{case.get('name')}` — {message}")
 
+          # 2) 失败步骤日志：只展示失败日志；没有失败标记时按修改时间取最新的日志。
+          logs = sorted(glob.glob(os.path.join(temp, '*.log')), key=os.path.getmtime, reverse=True)
+          snippets = []
+          markers = ('FAILURE:', 'What went wrong', 'Build failed', 'error:', 'Exception')
+          for log in logs:
+              try:
+                  text = open(log, errors='replace').read()
+              except OSError:
+                  continue
+              lines = text.splitlines()
+              start = next((i for i, line in enumerate(lines) if any(m in line for m in markers)), None)
+              if start is None and len(lines) > 120:
+                  start = len(lines) - 120
+              if start is not None:
+                  tail = lines[max(0, start - 5): start + 120]
+                  snippets.append(f"#### {os.path.basename(log)}（失败步骤日志）\n```\n" + '\n'.join(tail) + '\n```')
+          if not snippets:
+              for log in logs[:2]:
+                  try:
+                      tail = open(log, errors='replace').read().splitlines()[-80:]
+                  except OSError:
+                      continue
+                  snippets.append(f"#### {os.path.basename(log)}\n```\n" + '\n'.join(tail) + '\n```')
+
+          body_parts = []
           if lines:
-              body = "\n".join(lines)
-          else:
-              # 没有测试结果 = 失败发生在产出结果之前（Gradle/编译/内存），把日志末尾贴出来
-              import os
-              tails = []
-              for log in sorted(glob.glob(os.path.join(os.environ.get('RUNNER_TEMP', '/tmp'), '*.log'))):
-                  with open(log, errors='replace') as fh:
-                      tail = fh.read().splitlines()[-80:]
-                  tails.append('#### ' + os.path.basename(log) + '\n```\n' + '\n'.join(tail) + '\n```')
-              body = "\n\n".join(tails) if tails else "（既没有失败用例，也没有日志文件，见 Actions 页面）"
+              body_parts.append('### 失败的测试用例\n' + '\n'.join(lines[:80]))
+          if snippets:
+              body_parts.append('\n\n'.join(snippets))
+          body = '\n\n'.join(body_parts) if body_parts else '（既没有失败用例，也没有日志文件，见 Actions 页面）'
+          if len(body) > 60000:
+              body = body[:60000] + '\n\n（已截断，完整内容见 Actions 日志）'
           with open(sys.argv[1], 'w', encoding='utf-8') as fh:
-              fh.write(f"CI 失败：{body}\n")
+              fh.write(body)
           print(body)
           PY
+
+          # job summary：不需要 token 就能在 Actions 页面看到
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo "## CI 失败报告"; echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           # 用 curl 而不是 gh（避免 runner 上没有 gh），把 markdown 包成 JSON 提交
           python3 -c 'import json,sys;open("payload.json","w").write(json.dumps({"body": open(sys.argv[1]).read()}))' "$report"
