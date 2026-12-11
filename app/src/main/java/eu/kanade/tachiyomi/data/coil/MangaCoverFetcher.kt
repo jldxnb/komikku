@@ -129,7 +129,13 @@ class MangaCoverFetcher(
                 LocalCoverStore.forgetCover(mangaCover.mangaId, mangaCover.sourceId)
                 return null
             }
-            setRatioAndColorsInScope(mangaCover, bufferedSource = source.peek())
+            // 元数据提取不能和 Coil 共享同一个流：这里新开一个独立流，读完后由调用方关闭。
+            setRatioAndColorsInScope(mangaCover = mangaCover) {
+                UniFile.fromUri(options.context, uri.toUri())
+                    ?.openInputStream()
+                    ?.source()
+                    ?.buffer()
+            }
             SourceFetchResult(
                 source = ImageSource(source = source, fileSystem = FileSystem.SYSTEM),
                 mimeType = "image/*",
