@@ -9,23 +9,26 @@ import androidx.work.workDataOf
 import eu.kanade.tachiyomi.data.coil.LocalCoverStore
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.util.system.workManager
+import exh.log.xLogE
+import exh.log.xLogI
 import kotlinx.coroutines.CancellationException
-import logcat.LogPriority
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
-import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.manga.interactor.GetLibraryManga
 import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.Locale
 import kotlin.time.Duration.Companion.hours
 
 // KMK -->
 /**
- * 把应用封面缓存里的图补进各个漫画的下载目录（`cover.jpg`）。
+ * 把应用封面缓存里的图补进各个漫画的下载目录（`cover.<扩展名>`）。
  *
  * 只做本地复制：不联网、不新建目录、不覆盖已有封面。
+ * 反转遍历顺序：只扫描实际存在的下载目录再反查书库漫画，避免对未下载漫画做 SAF 查盘。
  * 触发方式：应用启动时（带节流）+ 设置 → 高级 → 书库 里的手动入口。
  */
 class LocalCoverBackfillJob(
@@ -37,6 +40,7 @@ class LocalCoverBackfillJob(
     private val preferenceStore: PreferenceStore = Injekt.get()
     private val downloadProvider: DownloadProvider = Injekt.get()
     private val sourceManager: SourceManager = Injekt.get()
+    private val storageManager: StorageManager = Injekt.get()
 
     override suspend fun doWork(): Result {
         val force = inputData.getBoolean(KEY_FORCE, false)
@@ -46,37 +50,49 @@ class LocalCoverBackfillJob(
         }
 
         return try {
+            val downloadsDir = storageManager.getDownloadsDirectory() ?: return Result.success()
+            val libraryBySource = getLibraryManga.await()
+                .asSequence()
+                .map { it.manga }
+                .filterNot { it.isLocal() }
+                .groupBy { it.source }
+            if (libraryBySource.isEmpty()) return Result.success()
+
+            val mangaByDirNameBySource = libraryBySource.mapValues { (_, mangas) ->
+                mangas.associateBy { downloadProvider.getMangaDirName(it.ogTitle) }
+            }
+            val sourceIdsByDirName = libraryBySource.keys
+                .groupBy { downloadProvider.getSourceDirName(sourceManager.getOrStub(it)).lowercase(Locale.ROOT) }
+
             var scanned = 0
             var written = 0
-            // 每个来源只查一次"下载目录在不在"，省掉大量无谓的磁盘查询
-            val sourceHasDownloads = HashMap<Long, Boolean>()
-
-            getLibraryManga.await().forEach { libraryManga ->
-                if (isStopped) return Result.failure()
-                val manga = libraryManga.manga
-                // 本地源漫画的封面由本地源自己管理，这里只管"下载目录"
-                if (manga.isLocal()) return@forEach
-
-                val hasDownloads = sourceHasDownloads.getOrPut(manga.source) {
-                    try {
-                        downloadProvider.findSourceDir(sourceManager.getOrStub(manga.source)) != null
-                    } catch (e: Exception) {
-                        false
-                    }
+            downloadsDir.listFiles().orEmpty()
+                .asSequence()
+                .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                .forEach { sourceDir ->
+                    if (isStopped) return Result.failure()
+                    val sourceIds = sourceIdsByDirName[sourceDir.name!!.lowercase(Locale.ROOT)] ?: return@forEach
+                    sourceDir.listFiles().orEmpty()
+                        .asSequence()
+                        .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                        .forEach { mangaDir ->
+                            if (isStopped) return Result.failure()
+                            val dirName = mangaDir.name!!
+                            sourceIds.forEach { sourceId ->
+                                val manga = mangaByDirNameBySource[sourceId]?.get(dirName) ?: return@forEach
+                                scanned++
+                                if (LocalCoverStore.backfillFromCache(manga, mangaDir)) written++
+                            }
+                        }
                 }
-                if (!hasDownloads) return@forEach
-
-                scanned++
-                if (LocalCoverStore.backfillFromCache(manga)) written++
-            }
 
             preferenceStore.getLong(Preference.appStateKey(KEY_LAST_RUN)).set(System.currentTimeMillis())
-            logcat(LogPriority.INFO) { "Local cover backfill: scanned=$scanned written=$written" }
+            xLogI("Local cover backfill: scanned=$scanned written=$written")
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e) { "Local cover backfill failed" }
+            xLogE("Local cover backfill failed", e)
             Result.failure()
         }
     }

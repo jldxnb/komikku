@@ -8,19 +8,18 @@ import java.io.Closeable
 import java.io.InputStream
 
 class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
-    val size = pfd.statSize
-    val address = Os.mmap(0, size, OsConstants.PROT_READ, OsConstants.MAP_PRIVATE, pfd.fileDescriptor, 0)
+    // KMK -->
+    // Declared before init so constructor cleanup can release the descriptor and mapping if
+    // Os.mmap() or checkEncryptionStatus() throws.
+    private val pfd = pfd
+    val size: Long
+    val address: Long
+    // KMK <--
 
     // KMK -->
     // Declared before the SY init block below on purpose: opening a password protected archive
     // reads an entry from within checkEncryptionStatus(), while the object is still constructed,
     // so the session state has to be initialized by then.
-
-    /**
-     * The archive's file descriptor, kept open so that [zipDirectory] can read entries directly.
-     * [close] releases it together with the mapping.
-     */
-    private val pfd = pfd
 
     /**
      * Entry index of a plain ZIP archive, when [ZipDirectory.parse] could read it. Set after the
@@ -63,31 +62,65 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
     var wrongPassword: Boolean? = null
         private set
     val archiveHashCode = pfd.hashCode()
-
-    init {
-        checkEncryptionStatus()
-    }
     // SY <--
 
-    // KMK -->
     init {
-        // A ZIP keeps an index of all of its entries, so pages can be read at random instead of
-        // walking the archive with libarchive.
-        if (!encrypted) {
-            zipDirectory = runCatching {
-                ZipDirectory.parse(FileDescriptorSource(pfd.fileDescriptor, size))
-            }.getOrNull()
+        // KMK -->
+        var mappedAddress = 0L
+        var mappedSize = 0L
+        try {
+            mappedSize = pfd.statSize
+            mappedAddress = Os.mmap(0, mappedSize, OsConstants.PROT_READ, OsConstants.MAP_PRIVATE, pfd.fileDescriptor, 0)
+            size = mappedSize
+            address = mappedAddress
+            // SY -->
+            checkEncryptionStatus()
+            // SY <--
+            // A ZIP keeps an index of all of its entries, so pages can be read at random instead of
+            // walking the archive with libarchive.
+            if (!encrypted) {
+                zipDirectory = try {
+                    ZipDirectory.parse(FileDescriptorSource(pfd.fileDescriptor, size))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } catch (t: Throwable) {
+            closed = true
+            resetSession()
+            zipDirectory = null
+            if (mappedAddress != 0L) {
+                try {
+                    Os.munmap(mappedAddress, mappedSize)
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                pfd.close()
+            } catch (_: Exception) {
+            }
+            throw t
         }
+        // KMK <--
     }
-    // KMK <--
 
-    inline fun <T> useEntries(block: (Sequence<ArchiveEntry>) -> T): T = ArchiveInputStream(
-        address,
-        size,
-        // SY -->
-        encrypted,
-        // SY <--
-    ).use { block(generateSequence { it.getNextEntry() }) }
+    @PublishedApi
+    internal fun checkNotClosed() {
+        check(!closed) { "ArchiveReader is closed" }
+    }
+
+    inline fun <T> useEntries(block: (Sequence<ArchiveEntry>) -> T): T = synchronized(this) {
+        // KMK -->
+        checkNotClosed()
+        // KMK <--
+        ArchiveInputStream(
+            address,
+            size,
+            // SY -->
+            encrypted,
+            // SY <--
+        ).use { block(generateSequence { it.getNextEntry() }) }
+    }
 
     // KMK -->
     /**
@@ -119,7 +152,7 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
 
         return try {
             positionSessionOn(entryName)?.readBytes()?.inputStream()
-        } catch (e: ArchiveException) {
+        } catch (e: Throwable) {
             resetSession()
             throw e
         }
@@ -168,9 +201,19 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
 
     private fun isPasswordIncorrect(entryName: String) {
         try {
-            getInputStream(entryName).use { stream ->
-                stream!!.read()
+            // KMK -->
+            // Probe only the first byte directly so opening an encrypted archive does not decode
+            // and buffer the entire first entry in memory.
+            ArchiveInputStream(address, size, encrypted).use { stream ->
+                while (true) {
+                    val entry = stream.getNextEntry() ?: break
+                    if (entry.name == entryName) {
+                        stream.read()
+                        break
+                    }
+                }
             }
+            // KMK <--
         } catch (e: ArchiveException) {
             if (e.message == "Incorrect passphrase") {
                 wrongPassword = true

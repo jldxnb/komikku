@@ -78,7 +78,7 @@ class SyncManager(
         /** 当前选中的同步服务在这个构建里是否真的可用。未启用时同样返回 false。 */
         fun isSyncServiceUsable(syncPreferences: SyncPreferences): Boolean {
             if (!syncPreferences.isSyncEnabled()) return false
-            return when (SyncService.fromInt(syncPreferences.syncService().get())) {
+            return when (SyncService.fromInt(syncPreferences.syncService.get())) {
                 SyncService.GOOGLE_DRIVE -> isGoogleDriveAvailable()
                 else -> true
             }

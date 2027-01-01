@@ -9,6 +9,7 @@ import io.mockk.mockkStatic
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import java.io.InputStream
+import java.util.Locale
 
 class ImageUtilTest {
 
@@ -59,6 +60,19 @@ class ImageUtilTest {
     fun `Still sniffs names it cannot recognize`() {
         shouldThrow<IllegalStateException> {
             ImageUtil.isImage("001.bin") { throw IllegalStateException("sniffed") }
+        }
+    }
+
+    @Test
+    fun `Detects uppercase extensions under Turkish locale`() {
+        val original = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            listOf("001.AVIF", "002.GIF", "003.JPEG", "004.CBI").forEach { name ->
+                ImageUtil.isImage(name, failIfSniffed) shouldBe true
+            }
+        } finally {
+            Locale.setDefault(original)
         }
     }
 }

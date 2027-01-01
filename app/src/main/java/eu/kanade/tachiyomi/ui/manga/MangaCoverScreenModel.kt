@@ -11,6 +11,7 @@ import coil3.request.ImageRequest
 import coil3.size.Size
 import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.tachiyomi.data.cache.CoverCache
+import eu.kanade.tachiyomi.data.coil.LocalCoverStore
 import eu.kanade.tachiyomi.data.saver.Image
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.saver.Location
@@ -123,6 +124,15 @@ class MangaCoverScreenModel(
             context.contentResolver.openInputStream(data)?.use {
                 try {
                     manga.editCover(Injekt.get(), it, updateManga, coverCache)
+                    // KMK -->
+                    if (manga.favorite) {
+                        LocalCoverStore.saveFromCachedCover(
+                            manga.id,
+                            manga.source,
+                            coverCache.getCustomCoverFile(manga.id),
+                        )
+                    }
+                    // KMK <--
                     notifyCoverUpdated(context)
                 } catch (e: Exception) {
                     notifyFailedCoverUpdate(context, e)
@@ -132,10 +142,14 @@ class MangaCoverScreenModel(
     }
 
     fun deleteCustomCover(context: Context) {
-        val mangaId = state.value?.id ?: return
+        val manga = state.value ?: return
+        val mangaId = manga.id
         screenModelScope.launchIO {
             try {
                 coverCache.deleteCustomCover(mangaId)
+                // KMK -->
+                LocalCoverStore.deleteLocalCover(manga)
+                // KMK <--
                 updateManga.awaitUpdateCoverLastModified(mangaId)
                 notifyCoverUpdated(context)
             } catch (e: Exception) {

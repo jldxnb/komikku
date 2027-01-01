@@ -74,9 +74,14 @@ class ReleaseServiceImpl(
     // KMK <--
 
     private fun getDownloadLink(release: GithubRelease, isFoss: Boolean): String? {
-        val map = release.assets.associate { asset ->
-            BUILD_TYPES.find { "-$it" in asset.name } to asset.downloadLink
-        }
+        // KMK -->
+        // Ignore non-APK assets (such as patch snapshot zips) so they never fall into map[null].
+        val map = release.assets
+            .filter { it.name.endsWith(".apk", ignoreCase = true) }
+            .associate { asset ->
+                BUILD_TYPES.find { "-$it" in asset.name } to asset.downloadLink
+            }
+        // KMK <--
 
         return if (!isFoss) {
             map[Build.SUPPORTED_ABIS[0]] ?: map[null]

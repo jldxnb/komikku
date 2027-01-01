@@ -100,8 +100,9 @@ class MangaCoverFetcher(
         }
 
         // KMK -->
-        // 本地封面优先：下载目录里已经有 cover 文件就直接用，不联网、不更新
-        if (isLibraryManga) {
+        // 本地封面优先：下载目录里已经有 cover 文件就直接用，不联网、不更新。
+        // 仅在允许自定义封面时使用，避免 USE_CUSTOM_COVER_KEY = false 时误返回镜像的自定义封面。
+        if (isLibraryManga && useCustomCover) {
             localCoverFetchResult()?.let { return it }
         }
         // KMK <--
@@ -231,8 +232,9 @@ class MangaCoverFetcher(
                 val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
                 if (responseCoverCache != null) {
                     // KMK -->
-                    // 网络真的拉到了封面 → 顺手落盘到漫画目录（失败不影响本次显示）
-                    if (isLibraryManga) {
+                    // 网络真的拉到了封面 → 顺手落盘到漫画目录（失败不影响本次显示）。
+                    // 仅在 useCustomCover = true 时写入（此时已确认没有自定义封面，避免覆盖镜像的自定义封面）。
+                    if (isLibraryManga && options.extras.getOrDefault(USE_CUSTOM_COVER_KEY)) {
                         LocalCoverStore.saveFromCachedCover(
                             mangaCover.mangaId,
                             mangaCover.sourceId,

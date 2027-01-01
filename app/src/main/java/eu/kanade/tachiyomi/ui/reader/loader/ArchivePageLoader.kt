@@ -59,42 +59,48 @@ internal class ArchivePageLoader(private val reader: ArchiveReader) : PageLoader
 
     override var isLocal: Boolean = true
 
-    override suspend fun getPages(): List<ReaderPage> = reader.useEntries { entries ->
+    // KMK -->
+    override suspend fun getPages(): List<ReaderPage> {
+        // Check CACHE_TO_DISK before entering useEntries: useEntries holds the reader monitor and
+        // DirectoryPageLoader.getPages() is suspending.
         // SY -->
         if (readerPreferences.archiveReaderMode.get() == ReaderPreferences.ArchiveReaderMode.CACHE_TO_DISK) {
             return DirectoryPageLoader(UniFile.fromFile(tmpDir)!!).getPages()
         }
         // SY <--
-        entries
-            .filter { it.isFile && ImageUtil.isImage(it.name) { reader.getInputStream(it.name)!! } }
-            .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
-            .mapIndexed { i, entry ->
-                // SY -->
-                val imageBytesDeferred: Deferred<ByteArray>? =
-                    when (readerPreferences.archiveReaderMode.get()) {
-                        ReaderPreferences.ArchiveReaderMode.LOAD_INTO_MEMORY -> {
-                            CoroutineScope(Dispatchers.IO).async {
-                                mutex.withLock {
-                                    reader.getInputStream(entry.name)!!.buffered().use { stream ->
-                                        stream.readBytes()
+        return reader.useEntries { entries ->
+            entries
+                .filter { it.isFile && ImageUtil.isImage(it.name) { reader.getInputStream(it.name)!! } }
+                .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
+                .mapIndexed { i, entry ->
+                    // SY -->
+                    val imageBytesDeferred: Deferred<ByteArray>? =
+                        when (readerPreferences.archiveReaderMode.get()) {
+                            ReaderPreferences.ArchiveReaderMode.LOAD_INTO_MEMORY -> {
+                                CoroutineScope(Dispatchers.IO).async {
+                                    mutex.withLock {
+                                        reader.getInputStream(entry.name)!!.buffered().use { stream ->
+                                            stream.readBytes()
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        else -> null
-                    }
-                val imageBytes by lazy { runBlocking { imageBytesDeferred?.await() } }
-                // SY <--
-                ReaderPage(i).apply {
-                    // SY -->
-                    stream = { imageBytes?.copyOf()?.inputStream() ?: reader.getInputStream(entry.name)!! }
+                            else -> null
+                        }
+                    val imageBytes by lazy { runBlocking { imageBytesDeferred?.await() } }
                     // SY <--
-                    status = Page.State.Ready
+                    ReaderPage(i).apply {
+                        // SY -->
+                        stream = { imageBytes?.copyOf()?.inputStream() ?: reader.getInputStream(entry.name)!! }
+                        // SY <--
+                        status = Page.State.Ready
+                    }
                 }
-            }
-            .toList()
+                .toList()
+        }
     }
+    // KMK <--
 
     override suspend fun loadPage(page: ReaderPage) {
         check(!isRecycled)

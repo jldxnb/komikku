@@ -11,7 +11,7 @@ name: KMK Release
 #   * push(personal)    只在本文件变化时跑，用来验证流水线本身
 #
 # 上游发新版时：把 personal 上的补丁 rebase 到新 tag，然后构建、签名、发布。
-# 冲突时任务失败（不自动乱解），按 docs/自维护发布手册.md 在本地处理。
+# 冲突时任务失败（不自动乱解），请在本地参考 .local/ 文档处理。
 #
 # 发布一致性约定（P0，见 2026-12 审查）：
 #   1. git tag `kmk-<上游 tag>` 必须指向**本次实际构建的 commit**。发布前用
@@ -64,8 +64,9 @@ jobs:
           ref: personal
           # versionName 后缀由 `git rev-list --count HEAD` 计算，需要完整历史
           fetch-depth: 0
-          # SYNC_TOKEN 具备 workflows 权限：后面要把 rebase 结果（含 workflow 文件）推回仓库
+          # 不把具备 workflows 权限的 SYNC_TOKEN 持久化到 .git/config，仅在 push 步骤临时注入
           token: ${{ secrets.SYNC_TOKEN }}
+          persist-credentials: false
 
       - name: Set up JDK
         uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520 # v5.4.0
@@ -86,10 +87,13 @@ jobs:
         id: target
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
 
-          tag="${{ inputs.tag }}"
+          tag="${INPUT_TAG:-}"
           # GitHub API 认证头：token 为空时匿名访问（本地调试/降级用），避免发出空的 Bearer 头。
           auth=()
           if [ -n "${GH_TOKEN:-}" ]; then
@@ -124,7 +128,7 @@ jobs:
 
           # 发布用 tag：默认 kmk-<上游 tag>，测试时可覆盖。
           default_release_tag="kmk-$tag"
-          release_tag="${{ inputs.release_tag }}"
+          release_tag="${INPUT_RELEASE_TAG:-}"
           if [ -z "$release_tag" ]; then
             release_tag="$default_release_tag"
           fi
@@ -135,7 +139,7 @@ jobs:
             -H 'Accept: application/vnd.github+json' \
             "${auth[@]}" \
             -H 'User-Agent: kmk-release' \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$release_tag")
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$release_tag")
           case "$release_http" in
             200) release_exists=true ;;
             404) release_exists=false ;;
@@ -156,7 +160,7 @@ jobs:
           #   - force：拒绝。确需重建时先人工删除对应 release 与 git tag，或换一个尚未发布过的 release_tag。
           skip=false
           if [ "$release_exists" = "true" ]; then
-            if [ "${{ inputs.force }}" != "true" ]; then
+            if [ "${INPUT_FORCE:-false}" != "true" ]; then
               skip=true
             else
               echo "::error::拒绝覆盖已发布的 release $release_tag（已存在的正式/测试 release 都不会被原地覆盖）。"
@@ -208,7 +212,7 @@ jobs:
               fi
               if [ "$conflicts" != "README.md" ]; then
                 git rebase --abort || true
-                echo "::error::把补丁 rebase 到 $tag 时冲突（$conflicts）。请按 docs/自维护发布手册.md 在本地解决后推送 personal。"
+                echo "::error::把补丁 rebase 到 $tag 时冲突（$conflicts）。请在本地解决后推送 personal。"
                 exit 1
               fi
               echo "==> README.md 冲突：保留我们自己的版本，继续"
@@ -249,7 +253,7 @@ jobs:
           # JitPack 按需构建，偶发解析失败，重试几次
           for attempt in 1 2 3; do
             { echo "=== unit tests, attempt $attempt ==="; } >> "$RUNNER_TEMP/unit-tests.log"
-            if ./gradlew :core:archive:testDebugUnitTest :core:common:testDebugUnitTest --console=plain 2>&1 | tee -a "$RUNNER_TEMP/unit-tests.log"; then
+            if ./gradlew :core:archive:testDebugUnitTest :core:common:testDebugUnitTest :domain:testReleaseUnitTest --console=plain 2>&1 | tee -a "$RUNNER_TEMP/unit-tests.log"; then
               exit 0
             fi
             echo "::warning::单元测试第 $attempt 次失败，重试"
@@ -412,13 +416,16 @@ jobs:
       # 不会连带触发其它流程。分支名按 release_tag 区分，避免 hotfix/测试构建覆盖正式版的 build 分支。
       - name: Push the rebased result to a build branch
         if: steps.target.outputs.skip != 'true'
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -euo pipefail
           release_tag="${{ steps.target.outputs.release_tag }}"
           branch="build/$release_tag"
           built_sha="${{ steps.rebase.outputs.sha }}"
-          git push --force origin "HEAD:refs/heads/$branch"
-          remote_sha=$(git ls-remote --refs origin "refs/heads/$branch" | awk '{print $1}' | head -n 1)
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth_header" push --force origin "HEAD:refs/heads/$branch"
+          remote_sha=$(git -c "http.https://github.com/.extraheader=$auth_header" ls-remote --refs origin "refs/heads/$branch" | awk '{print $1}' | head -n 1)
           if [ "$remote_sha" != "$built_sha" ]; then
             echo "::error::$branch 远端指向 $remote_sha，与本次构建 commit $built_sha 不一致"
             exit 1
@@ -430,13 +437,16 @@ jobs:
       # 该步骤只在 release 不存在时执行（已发布版本已在 Resolve 步骤跳过或拒绝）。
       - name: Point the release tag at the built commit
         if: steps.target.outputs.skip != 'true'
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -euo pipefail
           release_tag="${{ steps.target.outputs.release_tag }}"
           built_sha="${{ steps.rebase.outputs.sha }}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
           git tag -f "$release_tag" "$built_sha"
-          git push --force origin "refs/tags/$release_tag"
-          remote_sha=$(git ls-remote --refs origin "refs/tags/$release_tag" | awk '{print $1}' | head -n 1)
+          git -c "http.https://github.com/.extraheader=$auth_header" push --force origin "refs/tags/$release_tag"
+          remote_sha=$(git -c "http.https://github.com/.extraheader=$auth_header" ls-remote --refs origin "refs/tags/$release_tag" | awk '{print $1}' | head -n 1)
           if [ "$remote_sha" != "$built_sha" ]; then
             echo "::error::发布 tag $release_tag 远端指向 $remote_sha，与构建 commit $built_sha 不一致"
             exit 1

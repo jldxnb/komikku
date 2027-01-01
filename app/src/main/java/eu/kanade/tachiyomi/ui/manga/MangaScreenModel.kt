@@ -621,6 +621,10 @@ class MangaScreenModel(
                 // KMK -->
                 clearErrorFromDB(state.manga.id)
 
+                if (update.manga.ogTitle != state.manga.ogTitle) {
+                    LocalCoverStore.invalidateManga(state.manga.id)
+                }
+
                 if (manualFetch) {
                     // 下拉刷新时主动更新一次本地封面：只有真的从网络拉到才覆盖，失败保留原图
                     LocalCoverStore.refreshFromNetwork(update.manga, state.source)

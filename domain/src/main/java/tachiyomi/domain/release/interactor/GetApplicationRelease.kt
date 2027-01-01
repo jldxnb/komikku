@@ -129,11 +129,19 @@ internal fun parseReleaseVersion(isPreview: Boolean, versionTag: String): List<I
         // Removes prefixes like "r"
         versionTag.replace("[^\\d.]".toRegex(), "").toIntOrNull()?.let(::listOf)
     } else {
-        // Removes prefixes like "v"
-        versionTag.substringBefore('-')
-            .replace("[^\\d.]".toRegex(), "")
-            .split(".")
+        // KMK -->
+        // Strip fork prefix (kmk-) before substringBefore('-'), otherwise "kmk-v1.14.3" becomes "kmk" -> null.
+        val core = versionTag.trim()
+            .removePrefix("kmk-")
+            .removePrefix("KMK-")
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore('-')
+            .substringBefore('+')
+        if (core.isEmpty()) return null
+        core.split(".")
             .map { it.toIntOrNull() ?: return null }
+        // KMK <--
     }
 }
 

@@ -22,7 +22,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Adb = 'D:\Android\Sdk\platform-tools\adb.exe'
+$SdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { 'D:\Android\Sdk' }
+$Adb = Join-Path $SdkRoot 'platform-tools\adb.exe'
 if (-not (Test-Path $Adb)) { $Adb = 'adb' }
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -118,6 +119,6 @@ switch ($Action) {
         & $Adb uninstall app.komikku.dev
         Write-Host "删除测试文件 $Base ..."
         Invoke-Adb shell rm -rf $Base
-        Write-Host '完成。' -ForegroundColor Green
+            Write-Host '完成。' -ForegroundColor Green
     }
 }

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.core.net.toUri
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.coil.LocalCoverStore
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.source.Source
 import kotlinx.coroutines.CancellationException
@@ -44,6 +45,7 @@ import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.storage.nameWithoutExtension
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
+import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.download.service.DownloadPreferences
@@ -106,7 +108,11 @@ class DownloadCache(
         get() = File(context.cacheDir, "dl_index_cache_v3")
 
     private val rootDownloadsDirMutex = Mutex()
+
+    // KMK -->
+    @Volatile
     private var rootDownloadsDir = RootDirectory(storageManager.getDownloadsDirectory())
+    // KMK <--
 
     init {
         // Attempt to read cache file
@@ -151,9 +157,13 @@ class DownloadCache(
     fun getMangaDir(sourceId: Long, mangaTitle: String): UniFile? =
         mangaDirectoryOrNull(sourceId, mangaTitle)?.dir
 
-    /** 写入/清除本地封面后同步索引，立刻生效（不必等下一次全量扫描）。 */
+    /** 写入/清除本地封面后同步索引，立刻生效并防抖落盘（不触发 downloadCache.changes 重刷）。 */
     fun setLocalCoverUri(sourceId: Long, mangaTitle: String, uri: String?) {
-        mangaDirectoryOrNull(sourceId, mangaTitle)?.localCoverUri = uri
+        val mangaDir = mangaDirectoryOrNull(sourceId, mangaTitle) ?: return
+        if (mangaDir.localCoverUri != uri) {
+            mangaDir.localCoverUri = uri
+            updateDiskCache()
+        }
     }
 
     private fun mangaDirectoryOrNull(sourceId: Long, mangaTitle: String): MangaDirectory? =
@@ -369,9 +379,15 @@ class DownloadCache(
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val oldMangaDirName = provider.getMangaDirName(/* KMK --> */ manga.ogTitle /* KMK --> */)
             var oldChapterDirs: MutableSet<String>? = null
+            // KMK -->
+            var oldLocalCoverUri: String? = null
+            // KMK <--
             // Save the old name's cached chapter dirs
             if (sourceDir.mangaDirs.containsKey(oldMangaDirName)) {
                 oldChapterDirs = sourceDir.mangaDirs[oldMangaDirName]?.chapterDirs
+                // KMK -->
+                oldLocalCoverUri = sourceDir.mangaDirs[oldMangaDirName]?.localCoverUri
+                // KMK <--
                 sourceDir.mangaDirs -= oldMangaDirName
             }
 
@@ -387,6 +403,11 @@ class DownloadCache(
             if (!oldChapterDirs.isNullOrEmpty()) {
                 mangaDir.chapterDirs += oldChapterDirs
             }
+            // KMK -->
+            if (mangaDir.localCoverUri == null && oldLocalCoverUri != null) {
+                mangaDir.localCoverUri = oldLocalCoverUri
+            }
+            // KMK <--
         }
 
         notifyChanges()
@@ -497,7 +518,8 @@ class DownloadCache(
                             mangaDir.localCoverUri = files
                                 .firstOrNull {
                                     it.isFile &&
-                                        it.name?.substringBeforeLast('.')?.equals("cover", ignoreCase = true) == true
+                                        LocalCoverStore.isCoverFileName(it.name) &&
+                                        ImageUtil.isImage(it.name)
                                 }
                                 ?.uri
                                 ?.toString()
@@ -589,6 +611,7 @@ private class MangaDirectory(
     var chapterDirs: MutableSet<String> = mutableSetOf(),
     // KMK -->
     /** 该漫画目录里本地封面文件的 URI（没有则为 null）。加在末尾，旧磁盘缓存仍可解析。 */
+    @Volatile
     var localCoverUri: String? = null,
     // KMK <--
 )

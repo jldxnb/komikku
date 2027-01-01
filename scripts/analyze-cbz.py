@@ -89,7 +89,7 @@ def read_central_directory(path: Path) -> list[Entry]:
             "<IHHHHIIH", tail, pos
         )
 
-        cd_offset = _resolve_zip64(tail, pos, tail_len, size, cd_offset, total_entries)
+        cd_offset = _resolve_zip64(path, tail, pos, cd_offset, total_entries)
 
         fh.seek(cd_offset)
         cd = fh.read(cd_size)
@@ -124,7 +124,7 @@ def read_central_directory(path: Path) -> list[Entry]:
     return entries
 
 
-def _resolve_zip64(tail, pos, tail_len, size, cd_offset, total_entries) -> int:
+def _resolve_zip64(path: Path, tail, pos, cd_offset, total_entries) -> int:
     """Follow the ZIP64 locator when the classic EOCD holds sentinel values."""
     if cd_offset != 0xFFFFFFFF and total_entries != 0xFFFF:
         return cd_offset
@@ -133,7 +133,7 @@ def _resolve_zip64(tail, pos, tail_len, size, cd_offset, total_entries) -> int:
     if loc < 0:
         return cd_offset
     eocd64_offset = struct.unpack_from("<Q", tail, loc + 8)[0]
-    with open(sys.argv[1], "rb") as fh:
+    with path.open("rb") as fh:
         fh.seek(eocd64_offset)
         head = fh.read(56)
     if struct.unpack_from("<I", head, 0)[0] != EOCD64_SIG:
@@ -155,10 +155,11 @@ def simulate(entries: list[Entry]) -> dict:
     recognised), and the reader then requests the pages in name order.
     """
     files = [e for e in entries if not e.is_dir]
-    sniffed = [e for e in files if not e.detected_by_name]
-    pages_in_name_order = sorted((e for e in files if e.detected_by_name), key=lambda e: _natural_key(e.name))
+    archive_order = sorted(files, key=lambda e: e.local_offset)
+    sniffed = [e for e in archive_order if not e.detected_by_name]
+    pages_in_name_order = sorted((e for e in archive_order if e.detected_by_name), key=lambda e: _natural_key(e.name))
 
-    index_of = {e.name: i for i, e in enumerate(files)}
+    index_of = {e.name: i for i, e in enumerate(archive_order)}
 
     # --- legacy: positionSessionOn() equivalent, always restarting from entry 0 --------
     # Every variant pays for the one enumeration pass that ArchivePageLoader does over useEntries().
@@ -224,6 +225,7 @@ def report(path: Path) -> None:
     entries = read_central_directory(path)
     files = [e for e in entries if not e.is_dir]
     archive_order = sorted(files, key=lambda e: e.local_offset)
+    archive_index = {e.name: i for i, e in enumerate(archive_order)}
 
     print(f"entries: {len(entries)} ({len(files)} files, {len(entries) - len(files)} directories)")
     print()
@@ -242,7 +244,7 @@ def report(path: Path) -> None:
     print(f"page candidates (recognised by name): {total_pages}")
     print(f"entries needing a sniff      : {len(sniffed)}")
     for e in sniffed[:12]:
-        print(f"    index {files.index(e):>5}  {e.name}")
+        print(f"    index {archive_index[e.name]:>5}  {e.name}")
     if len(sniffed) > 12:
         print(f"    ... and {len(sniffed) - 12} more")
     print()
@@ -252,9 +254,9 @@ def report(path: Path) -> None:
     )
     print(f"archive order == page name order: {'YES' if order_matches else 'NO'}")
     if sniffed:
-        last = max(files.index(e) for e in sniffed)
-        print(f"last non-image entry at archive index {last} of {len(files)} "
-              f"({last / len(files) * 100:.0f}% through the archive)")
+        last = max(archive_index[e.name] for e in sniffed)
+        print(f"last non-image entry at archive index {last} of {len(archive_order)} "
+              f"({last / len(archive_order) * 100:.0f}% through the archive)")
     print()
 
     print(f"readNextHeader() calls to open the chapter and read it once through:")

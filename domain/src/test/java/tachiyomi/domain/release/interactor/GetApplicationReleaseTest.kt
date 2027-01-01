@@ -396,6 +396,10 @@ class GetApplicationReleaseTest {
     @Test
     fun `When parsing versions expect prefixes and debug suffix ignored`() {
         parseReleaseVersion(isPreview = false, versionTag = "v1.14.2") shouldBe listOf(1, 14, 2)
+        parseReleaseVersion(isPreview = false, versionTag = "kmk-v1.14.3") shouldBe listOf(1, 14, 3)
+        parseReleaseVersion(isPreview = false, versionTag = "kmk-v1.14.2.1") shouldBe listOf(1, 14, 2, 1)
+        parseReleaseVersion(isPreview = false, versionTag = "kmk-v1.14.2-1") shouldBe listOf(1, 14, 2)
+        parseReleaseVersion(isPreview = false, versionTag = "kmk-invalid") shouldBe null
         parseReleaseVersion(isPreview = false, versionTag = "1.14.2-1234") shouldBe listOf(1, 14, 2)
         parseReleaseVersion(isPreview = true, versionTag = "r1234") shouldBe listOf(1234)
         parseReleaseVersion(isPreview = true, versionTag = "v1.2.3") shouldBe null
@@ -404,6 +408,44 @@ class GetApplicationReleaseTest {
         compareReleaseVersions(listOf(1, 2), listOf(1, 2, 0)) shouldBe 0
         (compareReleaseVersions(listOf(1, 10), listOf(1, 9, 9)) > 0) shouldBe true
         (compareReleaseVersions(listOf(1), listOf(1, 0, 1)) < 0) shouldBe true
+    }
+
+    @Test
+    fun `When fork tag has newer version expect new update`() = runTest {
+        val next = release("kmk-v1.14.3")
+        coEvery { releaseService.releaseNotes(any()) } returns listOf(next)
+
+        val result = getApplicationRelease.await(stableArguments("1.14.2"))
+
+        result shouldBe GetApplicationRelease.Result.NewUpdate(listOf(next).getLatest()!!)
+    }
+
+    @Test
+    fun `When fork tag has four-part hotfix expect new update`() = runTest {
+        val next = release("kmk-v1.14.2.1")
+        coEvery { releaseService.releaseNotes(any()) } returns listOf(next)
+
+        val result = getApplicationRelease.await(stableArguments("1.14.2"))
+
+        result shouldBe GetApplicationRelease.Result.NewUpdate(listOf(next).getLatest()!!)
+    }
+
+    @Test
+    fun `When fork tag only differs by hyphen suffix expect no new update`() = runTest {
+        coEvery { releaseService.releaseNotes(any()) } returns listOf(release("kmk-v1.14.2-1"))
+
+        val result = getApplicationRelease.await(stableArguments("1.14.2"))
+
+        result shouldBe GetApplicationRelease.Result.NoNewUpdate
+    }
+
+    @Test
+    fun `When fork tag is malformed expect no new update without throwing`() = runTest {
+        coEvery { releaseService.releaseNotes(any()) } returns listOf(release("kmk-invalid"))
+
+        val result = getApplicationRelease.await(stableArguments("1.14.2"))
+
+        result shouldBe GetApplicationRelease.Result.NoNewUpdate
     }
     // KMK <--
 }

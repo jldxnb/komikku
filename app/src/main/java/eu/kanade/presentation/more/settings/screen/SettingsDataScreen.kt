@@ -558,7 +558,7 @@ object SettingsDataScreen : SearchableSettings {
         val googleDriveAvailable = SyncManager.isGoogleDriveAvailable()
         LaunchedEffect(googleDriveAvailable, syncService) {
             if (!googleDriveAvailable && syncService == SyncManager.SyncService.GOOGLE_DRIVE.value) {
-                syncPreferences.syncService().set(SyncManager.SyncService.NONE.value)
+                syncPreferences.syncService.set(SyncManager.SyncService.NONE.value)
             }
         }
         // KMK <--

@@ -78,14 +78,17 @@ jobs:
         uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6
 
       - name: Check code format
-        run: ./gradlew spotlessCheck
+        run: |
+          set -o pipefail
+          ./gradlew spotlessCheck --console=plain 2>&1 | tee "$RUNNER_TEMP/spotless.log"
 
       - name: Run unit tests
         run: |
           set -o pipefail
           # JitPack 按需构建，偶发解析失败，重试几次
           for attempt in 1 2 3; do
-            if ./gradlew testDebugUnitTest --console=plain 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"; then
+            { echo "=== unit tests, attempt $attempt ==="; } >> "$RUNNER_TEMP/unit-tests.log"
+            if ./gradlew testDebugUnitTest --console=plain 2>&1 | tee -a "$RUNNER_TEMP/unit-tests.log"; then
               exit 0
             fi
             echo "::warning::单元测试第 $attempt 次失败，重试"
@@ -96,9 +99,12 @@ jobs:
 
       - name: Build debug APK
         run: |
-          set -euo pipefail
+          set -o pipefail
           for attempt in 1 2 3; do
-            if ./gradlew assembleDebug --console=plain; then exit 0; fi
+            { echo "=== assembleDebug, attempt $attempt ==="; } >> "$RUNNER_TEMP/build-debug.log"
+            if ./gradlew assembleDebug --console=plain 2>&1 | tee -a "$RUNNER_TEMP/build-debug.log"; then
+              exit 0
+            fi
             echo "::warning::assembleDebug 第 $attempt 次失败，重试"
             sleep 20
           done
@@ -152,17 +158,23 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 失败时把挂掉的测试用例名贴成 commit 评论：任何人都能匿名读到，
+      # 失败时把真正的失败日志贴成 commit 评论 + job summary：任何人都能匿名读到，
       # 这样排查 CI 失败不需要 token/登录。
       - name: Report failing tests as a commit comment
         if: failure()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/failing-tests.md"
           python3 - "$report" <<'PY'
-          import glob, sys, xml.etree.ElementTree as ET
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          temp = os.environ.get('RUNNER_TEMP', '/tmp')
 
           paths = []
           for pattern in (
@@ -172,7 +184,7 @@ jobs:
           ):
               paths += glob.glob(pattern)
 
-          lines = []
+          failed_tests = []
           for path in sorted(set(paths)):
               try:
                   root = ET.parse(path).getroot()
@@ -181,26 +193,52 @@ jobs:
               for case in root.iter('testcase'):
                   for problem in list(case.findall('failure')) + list(case.findall('error')):
                       message = (problem.get('message') or '').replace('\n', ' ')[:400]
-                      lines.append(f"- `{case.get('classname')}.{case.get('name')}` — {message}")
+                      failed_tests.append(f"- `{case.get('classname')}.{case.get('name')}` — {message}")
 
-          if lines:
-              body = "\n".join(lines)
-          else:
-              # 没有测试结果 = 失败发生在产出结果之前（Gradle/编译/内存），把日志末尾贴出来
-              import os
-              tails = []
-              for log in sorted(glob.glob(os.path.join(os.environ.get('RUNNER_TEMP', '/tmp'), '*.log'))):
-                  with open(log, errors='replace') as fh:
-                      tail = fh.read().splitlines()[-80:]
-                  tails.append('#### ' + os.path.basename(log) + '\n```\n' + '\n'.join(tail) + '\n```')
-              body = "\n\n".join(tails) if tails else "（既没有失败用例，也没有日志文件，见 Actions 页面）"
+          logs = sorted(glob.glob(os.path.join(temp, '*.log')), key=os.path.getmtime, reverse=True)
+          snippets = []
+          markers = ('FAILURE:', 'What went wrong', 'Build failed', 'error:', 'Exception')
+          for log in logs:
+              try:
+                  text = open(log, errors='replace').read()
+              except OSError:
+                  continue
+              log_lines = text.splitlines()
+              start = next((i for i, line in enumerate(log_lines) if any(m in line for m in markers)), None)
+              if start is not None:
+                  tail = log_lines[max(0, start - 5): start + 120]
+                  snippets.append(f"#### {os.path.basename(log)}（失败步骤日志）\n```\n" + '\n'.join(tail) + '\n```')
+          if not snippets:
+              for log in logs[:2]:
+                  try:
+                      tail = open(log, errors='replace').read().splitlines()[-80:]
+                  except OSError:
+                      continue
+                  snippets.append(f"#### {os.path.basename(log)}\n```\n" + '\n'.join(tail) + '\n```')
+
+          body_parts = []
+          if failed_tests:
+              body_parts.append('### 失败的测试用例\n' + '\n'.join(failed_tests[:80]))
+          if snippets:
+              body_parts.append('\n\n'.join(snippets))
+          body = '\n\n'.join(body_parts) if body_parts else '（既没有失败用例，也没有日志文件，见 Actions 页面）'
+          if len(body) > 60000:
+              body = body[:60000] + '\n\n（已截断，完整内容见 Actions 日志）'
           with open(sys.argv[1], 'w', encoding='utf-8') as fh:
-              fh.write(f"CI 失败：{body}\n")
+              fh.write(body)
           print(body)
           PY
 
-          gh api "repos/${{ github.repository }}/commits/$GITHUB_SHA/comments" \
-            -f body="$(cat "$report")" > /dev/null && echo "已把失败用例发到 commit 评论"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo "## CI 失败报告"; echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          python3 -c 'import json,sys;open(sys.argv[2],"w").write(json.dumps({"body": open(sys.argv[1]).read()}))' "$report" "$RUNNER_TEMP/payload.json"
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" \
+            --data-binary "@$RUNNER_TEMP/payload.json" -o /dev/null -w 'commit comment HTTP %{http_code}\n'
   publish:
     name: Publish release
     runs-on: ubuntu-24.04

@@ -133,7 +133,7 @@ class SyncDataJob(private val context: Context, workerParams: WorkerParameters) 
         fun stop(context: Context) {
             // KMK -->
             val syncPreferences = Injekt.get<SyncPreferences>()
-            val syncEnabled = syncPreferences.isSyncEnabled()
+            val syncEnabled = SyncManager.isSyncServiceUsable(syncPreferences)
             // KMK <--
             val wm = context.workManager
             val workQuery = WorkQuery.Builder.fromTags(listOf(TAG_JOB, TAG_AUTO, TAG_MANUAL))
