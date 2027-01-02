@@ -224,6 +224,16 @@ class DownloadManager(
         removeFromDownloadQueue(downloads.map { it.chapter })
     }
 
+    // KMK -->
+    fun cancelQueuedDownloads(manga: Manga) {
+        downloader.removeFromQueue(manga)
+    }
+
+    fun hasActiveDownload(mangaId: Long): Boolean {
+        return downloader.hasActiveDownload(mangaId)
+    }
+    // KMK <--
+
     /**
      * Deletes the directories of a list of downloaded chapters.
      *
@@ -315,7 +325,11 @@ class DownloadManager(
      * return the list of all manga folders
      */
     fun getMangaFolders(source: Source): List<UniFile> {
-        return provider.findSourceDir(source)?.listFiles()?.toList().orEmpty()
+        // KMK -->
+        return provider.findSourceDir(source)?.listFiles()
+            ?.filter { it.isDirectory }
+            .orEmpty()
+        // KMK <--
     }
 
     /**
@@ -390,7 +404,9 @@ class DownloadManager(
     fun deletePendingChapters() {
         val pendingChapters = pendingDeleter.getPendingChapters()
         for ((manga, chapters) in pendingChapters) {
-            val source = sourceManager.get(manga.source) ?: continue
+            // KMK -->
+            val source = sourceManager.getOrStub(manga.source)
+            // KMK <--
             deleteChapters(chapters, manga, source)
         }
     }

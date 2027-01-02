@@ -121,6 +121,116 @@ fun ClearMangaDialog(
         },
     )
 }
+
+@Composable
+fun ConvertToLocalDialog(
+    downloadedCount: Int,
+    totalCount: Int,
+    undownloadedCount: Int,
+    undownloadedWithProgressCount: Int,
+    skippedSharedSourceCount: Int,
+    preferredDirName: String,
+    hasConflict: Boolean,
+    onDismissRequest: () -> Unit,
+    onConfirm: (keepUndownloadedChapters: Boolean, keepOriginal: Boolean) -> Unit,
+) {
+    var keepOriginal by rememberSaveable { mutableStateOf(true) }
+    var keepUndownloaded by rememberSaveable { mutableStateOf(undownloadedWithProgressCount > 0) }
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(text = stringResource(MR.strings.action_cancel))
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onDismissRequest()
+                    onConfirm(keepUndownloaded, keepOriginal)
+                },
+            ) {
+                Text(
+                    text = stringResource(
+                        if (hasConflict) {
+                            KMR.strings.convert_to_local_confirm_rename
+                        } else {
+                            KMR.strings.convert_to_local_confirm
+                        },
+                    ),
+                )
+            }
+        },
+        title = {
+            Text(text = stringResource(KMR.strings.convert_to_local_title))
+        },
+        text = {
+            Column {
+                Text(
+                    text = stringResource(KMR.strings.convert_to_local_summary, downloadedCount, totalCount),
+                )
+                if (hasConflict) {
+                    Spacer(modifier = Modifier.height(MaterialTheme.padding.small))
+                    Text(
+                        text = stringResource(KMR.strings.convert_to_local_conflict_warning, preferredDirName),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (skippedSharedSourceCount > 0) {
+                    Spacer(modifier = Modifier.height(MaterialTheme.padding.small))
+                    Text(
+                        text = stringResource(KMR.strings.convert_to_local_shared_source_warning, skippedSharedSourceCount),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(modifier = Modifier.height(MaterialTheme.padding.small))
+                LabeledCheckbox(
+                    label = stringResource(KMR.strings.convert_to_local_keep_original),
+                    checked = keepOriginal,
+                    onCheckedChange = { keepOriginal = it },
+                )
+                Text(
+                    text = stringResource(KMR.strings.convert_to_local_keep_original_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (undownloadedCount > 0) {
+                    Spacer(modifier = Modifier.height(MaterialTheme.padding.small))
+                    LabeledCheckbox(
+                        label = stringResource(KMR.strings.convert_to_local_keep_undownloaded),
+                        checked = keepUndownloaded,
+                        onCheckedChange = { keepUndownloaded = it },
+                    )
+                    Text(
+                        text = stringResource(KMR.strings.convert_to_local_keep_undownloaded_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (undownloadedWithProgressCount > 0 && !keepUndownloaded) {
+                        Spacer(modifier = Modifier.height(MaterialTheme.padding.extraSmall))
+                        Text(
+                            text = stringResource(
+                                KMR.strings.convert_to_local_progress_warning,
+                                undownloadedWithProgressCount,
+                            ),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(MaterialTheme.padding.small))
+                Text(
+                    text = stringResource(KMR.strings.convert_to_local_sync_warning),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+    )
+}
 // KMK <--
 
 @Composable

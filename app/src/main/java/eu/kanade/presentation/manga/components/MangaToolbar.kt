@@ -55,6 +55,7 @@ fun MangaToolbar(
     onClickSourceSettings: (() -> Unit)?,
     onClearManga: () -> Unit,
     onOpenMangaFolder: (() -> Unit)?,
+    onConvertToLocal: (() -> Unit)?,
     // KMK <--
     onClickRecommend: (() -> Unit)?,
     onClickMerge: (() -> Unit)?,
@@ -240,6 +241,14 @@ fun MangaToolbar(
                             AppBar.OverflowAction(
                                 title = stringResource(KMR.strings.action_open_folder),
                                 onClick = onOpenMangaFolder,
+                            ),
+                        )
+                    }
+                    if (onConvertToLocal != null) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(KMR.strings.action_convert_to_local),
+                                onClick = onConvertToLocal,
                             ),
                         )
                     }

@@ -55,6 +55,7 @@ import tachiyomi.domain.storage.service.StorageManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.util.Locale
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
@@ -166,10 +167,16 @@ class DownloadCache(
         }
     }
 
-    private fun mangaDirectoryOrNull(sourceId: Long, mangaTitle: String): MangaDirectory? =
-        rootDownloadsDir.sourceDirs.get(sourceId)
-            ?.mangaDirs
-            ?.get(provider.getMangaDirName(mangaTitle))
+    private fun mangaDirectoryOrNull(sourceId: Long, mangaTitle: String): MangaDirectory? {
+        val sourceDir = rootDownloadsDir.sourceDirs[sourceId] ?: return null
+        return findMangaDirEntry(sourceDir, mangaTitle)?.second
+    }
+
+    private fun findMangaDirEntry(sourceDir: SourceDirectory, mangaTitle: String): Pair<String, MangaDirectory>? {
+        return provider.getValidMangaDirNames(mangaTitle).asSequence()
+            .mapNotNull { name -> sourceDir.mangaDirs[name]?.let { name to it } }
+            .firstOrNull()
+    }
     // KMK <--
 
     /**
@@ -200,7 +207,9 @@ class DownloadCache(
 
         val sourceDir = rootDownloadsDir.sourceDirs[sourceId]
         if (sourceDir != null) {
-            val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(mangaTitle)]
+            // KMK -->
+            val mangaDir = findMangaDirEntry(sourceDir, mangaTitle)?.second
+            // KMK <--
             if (mangaDir != null) {
                 return provider.getValidChapterDirNames(
                     chapterName,
@@ -238,9 +247,9 @@ class DownloadCache(
 
         val sourceDir = rootDownloadsDir.sourceDirs[manga.source]
         if (sourceDir != null) {
-            val mangaDir = sourceDir.mangaDirs[
-                provider.getMangaDirName(/* SY --> */ manga.ogTitle /* SY <-- */),
-            ]
+            // KMK -->
+            val mangaDir = findMangaDirEntry(sourceDir, /* SY --> */ manga.ogTitle /* SY <-- */)?.second
+            // KMK <--
             if (mangaDir != null) {
                 return mangaDir.chapterDirs.size
             }
@@ -262,17 +271,44 @@ class DownloadCache(
             if (sourceDir == null) {
                 val source = sourceManager.get(manga.source) ?: return
                 val sourceUniFile = provider.findSourceDir(source) ?: return
-                sourceDir = SourceDirectory(sourceUniFile)
-                rootDownloadsDir.sourceDirs += manga.source to sourceDir
+                // KMK -->
+                // Reuse any existing SourceDirectory for the same URI and link every source id
+                // sharing this folder (e.g. a stored stub and an installed source).
+                val existingSourceDir = rootDownloadsDir.sourceDirs.values
+                    .firstOrNull { it.dir?.uri == sourceUniFile.uri }
+                sourceDir = existingSourceDir ?: SourceDirectory(sourceUniFile)
+                if (existingSourceDir == null) {
+                    val dirName = sourceUniFile.name?.lowercase(Locale.ROOT)
+                    val metaId = provider.readSourceMeta(sourceUniFile)?.id
+                    val matchingIds = getSources()
+                        .filter { candidate ->
+                            dirName != null &&
+                                provider.getValidSourceDirNames(candidate)
+                                    .any { it.lowercase(Locale.ROOT) == dirName }
+                        }
+                        .map { it.id }
+                        .let { if (metaId != null) it + metaId else it }
+                        .plus(manga.source)
+                        .distinct()
+                    matchingIds.forEach { id ->
+                        rootDownloadsDir.sourceDirs += id to sourceDir
+                    }
+                } else {
+                    rootDownloadsDir.sourceDirs += manga.source to sourceDir
+                }
+                // KMK <--
             }
 
             // Retrieve the cached manga directory or cache a new one
-            val mangaDirName = provider.getMangaDirName(/* SY --> */ manga.ogTitle /* SY <-- */)
-            var mangaDir = sourceDir.mangaDirs[mangaDirName]
+            // KMK -->
+            val actualDirName = mangaUniFile.name ?: provider.getMangaDirName(/* SY --> */ manga.ogTitle /* SY <-- */)
+            var mangaDir = sourceDir.mangaDirs[actualDirName]
+                ?: findMangaDirEntry(sourceDir, /* SY --> */ manga.ogTitle /* SY <-- */)?.second
             if (mangaDir == null) {
                 mangaDir = MangaDirectory(mangaUniFile)
-                sourceDir.mangaDirs += mangaDirName to mangaDir
+                sourceDir.mangaDirs += actualDirName to mangaDir
             }
+            // KMK <--
 
             // Save the chapter directory
             mangaDir.chapterDirs += chapterDirName
@@ -290,13 +326,9 @@ class DownloadCache(
     suspend fun removeChapter(chapter: Chapter, manga: Manga) {
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDir = sourceDir.mangaDirs[
-                provider.getMangaDirName(
-                    // SY -->
-                    manga.ogTitle,
-                    // SY <--
-                ),
-            ] ?: return
+            // KMK -->
+            val mangaDir = findMangaDirEntry(sourceDir, /* SY --> */ manga.ogTitle /* SY <-- */)?.second ?: return
+            // KMK <--
             provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
                 if (it in mangaDir.chapterDirs) {
                     mangaDir.chapterDirs -= it
@@ -311,7 +343,9 @@ class DownloadCache(
     suspend fun removeFolders(folders: List<String>, manga: Manga) {
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(manga.ogTitle)] ?: return
+            // KMK -->
+            val mangaDir = findMangaDirEntry(sourceDir, manga.ogTitle)?.second ?: return
+            // KMK <--
             folders.forEach { chapter ->
                 if (chapter in mangaDir.chapterDirs) {
                     mangaDir.chapterDirs -= chapter
@@ -331,13 +365,9 @@ class DownloadCache(
     suspend fun removeChapters(chapters: List<Chapter>, manga: Manga) {
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDir = sourceDir.mangaDirs[
-                provider.getMangaDirName(
-                    // SY -->
-                    manga.ogTitle,
-                    // SY <--
-                ),
-            ] ?: return
+            // KMK -->
+            val mangaDir = findMangaDirEntry(sourceDir, /* SY --> */ manga.ogTitle /* SY <-- */)?.second ?: return
+            // KMK <--
             chapters.forEach { chapter ->
                 provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
                     if (it in mangaDir.chapterDirs) {
@@ -358,10 +388,10 @@ class DownloadCache(
     suspend fun removeManga(manga: Manga) {
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDirName = provider.getMangaDirName(/* SY --> */ manga.ogTitle /* SY <-- */)
-            if (sourceDir.mangaDirs.containsKey(mangaDirName)) {
-                sourceDir.mangaDirs -= mangaDirName
-            }
+            // KMK -->
+            val matchedKey = findMangaDirEntry(sourceDir, /* SY --> */ manga.ogTitle /* SY <-- */)?.first ?: return
+            sourceDir.mangaDirs -= matchedKey
+            // KMK <--
         }
 
         notifyChanges()
@@ -377,22 +407,19 @@ class DownloadCache(
     suspend fun renameManga(manga: Manga, mangaUniFile: UniFile, newTitle: String) {
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val oldMangaDirName = provider.getMangaDirName(/* KMK --> */ manga.ogTitle /* KMK --> */)
-            var oldChapterDirs: MutableSet<String>? = null
             // KMK -->
+            val oldEntry = findMangaDirEntry(sourceDir, manga.ogTitle)
+            var oldChapterDirs: MutableSet<String>? = null
             var oldLocalCoverUri: String? = null
-            // KMK <--
-            // Save the old name's cached chapter dirs
-            if (sourceDir.mangaDirs.containsKey(oldMangaDirName)) {
-                oldChapterDirs = sourceDir.mangaDirs[oldMangaDirName]?.chapterDirs
-                // KMK -->
-                oldLocalCoverUri = sourceDir.mangaDirs[oldMangaDirName]?.localCoverUri
-                // KMK <--
-                sourceDir.mangaDirs -= oldMangaDirName
+            if (oldEntry != null) {
+                oldChapterDirs = oldEntry.second.chapterDirs
+                oldLocalCoverUri = oldEntry.second.localCoverUri
+                sourceDir.mangaDirs -= oldEntry.first
             }
 
             // Retrieve/create the cached manga directory for new name
-            val newMangaDirName = provider.getMangaDirName(newTitle)
+            val newMangaDirName = mangaUniFile.name ?: provider.getMangaDirName(newTitle)
+            // KMK <--
             var mangaDir = sourceDir.mangaDirs[newMangaDirName]
             if (mangaDir == null) {
                 mangaDir = MangaDirectory(mangaUniFile)
@@ -476,7 +503,17 @@ class DownloadCache(
             // SY <--
 
             // A stored stub can share its name with an installed source, so a folder can belong to several ids
-            val sourceIdsByDirName = sources.groupBy({ provider.getSourceDirName(it).lowercase() }, { it.id })
+            // KMK -->
+            // Match both new shortened and legacy 240-byte source dir names, plus .source_meta IDs
+            // so degraded StubSources still resolve their existing folders.
+            val sourceIdsByDirName = buildMap<String, MutableSet<Long>> {
+                sources.forEach { source ->
+                    provider.getValidSourceDirNames(source).forEach { candidate ->
+                        getOrPut(candidate.lowercase(Locale.ROOT)) { mutableSetOf() }.add(source.id)
+                    }
+                }
+            }
+            // KMK <--
 
             rootDownloadsDirMutex.withLock {
                 val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory())
@@ -485,7 +522,11 @@ class DownloadCache(
                     .filter { it.isDirectory && !it.name.isNullOrBlank() }
                     .flatMap { dir ->
                         val sourceDir = SourceDirectory(dir)
-                        sourceIdsByDirName[dir.name!!.lowercase()].orEmpty().map { it to sourceDir }
+                        // KMK -->
+                        val matchedIds = sourceIdsByDirName[dir.name!!.lowercase(Locale.ROOT)].orEmpty().toMutableSet()
+                        provider.readSourceMeta(dir)?.id?.let { matchedIds.add(it) }
+                        matchedIds.map { it to sourceDir }
+                        // KMK <--
                     }
                     .toMap()
 

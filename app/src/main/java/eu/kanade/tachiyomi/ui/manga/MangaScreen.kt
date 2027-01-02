@@ -52,6 +52,7 @@ import eu.kanade.presentation.manga.DuplicateMangaDialog
 import eu.kanade.presentation.manga.EditCoverAction
 import eu.kanade.presentation.manga.MangaScreen
 import eu.kanade.presentation.manga.components.ClearMangaDialog
+import eu.kanade.presentation.manga.components.ConvertToLocalDialog
 import eu.kanade.presentation.manga.components.DeleteChaptersDialog
 import eu.kanade.presentation.manga.components.MangaCoverDialog
 import eu.kanade.presentation.manga.components.ScanlatorFilterDialog
@@ -117,6 +118,7 @@ import tachiyomi.i18n.MR
 import tachiyomi.i18n.kmk.KMR
 import tachiyomi.i18n.sy.SYMR
 import tachiyomi.presentation.core.screens.LoadingScreen
+import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
@@ -427,7 +429,16 @@ class MangaScreen(
                     )
                 }
             }
-                .takeIf { successState.source !is StubSource },
+                // KMK -->
+                .takeIf { successState.source !is StubSource || successState.chapters.any { it.isDownloaded } },
+            onConvertToLocal = { screenModel.showConvertToLocalDialog() }
+                .takeIf {
+                    !successState.manga.isLocal() &&
+                        successState.manga.source != MERGED_SOURCE_ID &&
+                        successState.mergedData == null &&
+                        successState.chapters.any { it.isDownloaded }
+                },
+            // KMK <--
             onRelatedMangasScreenClick = {
                 if (successState.isRelatedMangasFetched == null) {
                     scope.launchIO { screenModel.fetchRelatedMangasFromSource(onDemand = true) }
@@ -641,6 +652,21 @@ class MangaScreen(
                 ClearMangaDialog(
                     onDismissRequest = onDismissRequest,
                     onConfirm = screenModel::clearManga,
+                )
+            }
+            is MangaScreenModel.Dialog.ConvertToLocal -> {
+                ConvertToLocalDialog(
+                    downloadedCount = dialog.plan.downloadedItems.size,
+                    totalCount = dialog.plan.totalChapters,
+                    undownloadedCount = dialog.plan.undownloadedChapterIds.size,
+                    undownloadedWithProgressCount = dialog.plan.undownloadedWithProgressCount,
+                    skippedSharedSourceCount = dialog.plan.skippedSharedSourceCount,
+                    preferredDirName = dialog.plan.preferredDirName,
+                    hasConflict = dialog.plan.hasConflict,
+                    onDismissRequest = onDismissRequest,
+                    onConfirm = { keepUndownloaded, keepOriginal ->
+                        screenModel.convertToLocal(dialog.plan, keepUndownloaded, keepOriginal)
+                    },
                 )
             }
             // KMK <--

@@ -28,6 +28,7 @@ import eu.kanade.core.util.addOrRemove
 import eu.kanade.core.util.insertSeparators
 import eu.kanade.domain.chapter.interactor.GetAvailableScanlators
 import eu.kanade.domain.chapter.interactor.SetReadStatus
+import eu.kanade.domain.manga.interactor.ConvertDownloadToLocal
 import eu.kanade.domain.manga.interactor.GetExcludedScanlators
 import eu.kanade.domain.manga.interactor.GetPagePreviews
 import eu.kanade.domain.manga.interactor.SetExcludedScanlators
@@ -187,6 +188,7 @@ class MangaScreenModel(
     // KMK -->
     private val sourcePreferences: SourcePreferences = Injekt.get(),
     private val downloadProvider: DownloadProvider = Injekt.get(),
+    private val convertDownloadToLocal: ConvertDownloadToLocal = Injekt.get(),
     // KMK <--
     private val trackerManager: TrackerManager = Injekt.get(),
     private val trackChapter: TrackChapter = Injekt.get(),
@@ -946,7 +948,9 @@ class MangaScreenModel(
      */
     fun openMangaFolder(currentSource: Source?, currentManga: Manga?) {
         try {
-            if (currentManga == null || currentSource == null || currentSource is StubSource) return
+            // KMK -->
+            if (currentManga == null || currentSource == null) return
+            // KMK <--
 
             val mangaDir = downloadProvider.findMangaDir(/* SY --> */ currentManga.ogTitle /* SY <-- */, currentSource) ?: return
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1325,10 +1329,11 @@ class MangaScreenModel(
     ) {
         when (action) {
             ChapterDownloadAction.START -> {
+                // KMK -->
+                // Let queueChapters() atomically reset ERROR items, enqueue new chapters and start
+                // DownloadJob on IO instead of racing with a synchronous startDownloads() call here.
                 startDownload(items.map { it.chapter }, false)
-                if (items.any { it.downloadState == Download.State.ERROR }) {
-                    downloadManager.startDownloads()
-                }
+                // KMK <--
             }
             ChapterDownloadAction.START_NOW -> {
                 val chapter = items.singleOrNull()?.chapter ?: return
@@ -1783,10 +1788,15 @@ class MangaScreenModel(
 
     fun toggleAllSelection(selected: Boolean) {
         updateSuccessState { successState ->
+            // KMK -->
+            // When selecting all, match the visible filtered list submitted by the bottom action bar.
+            val visibleIds = if (selected) successState.processedChapters.mapTo(HashSet()) { it.id } else null
             val newChapters = successState.chapters.map {
-                selectedChapterIds.addOrRemove(it.id, selected)
-                it.copy(selected = selected)
+                val shouldSelect = if (selected) it.id in visibleIds!! else false
+                selectedChapterIds.addOrRemove(it.id, shouldSelect)
+                it.copy(selected = shouldSelect)
             }
+            // KMK <--
             selectedPositions[0] = -1
             selectedPositions[1] = -1
             successState.copy(chapters = newChapters)
@@ -1919,6 +1929,7 @@ class MangaScreenModel(
 
         // KMK -->
         data object ClearManga : Dialog
+        data class ConvertToLocal(val plan: ConvertDownloadToLocal.PrepareResult.Ready) : Dialog
         // KMK <--
 
         data object SettingsSheet : Dialog
@@ -1985,6 +1996,67 @@ class MangaScreenModel(
     // KMK -->
     fun showClearMangaDialog() {
         updateSuccessState { it.copy(dialog = Dialog.ClearManga) }
+    }
+
+    fun showConvertToLocalDialog() {
+        val state = successState ?: return
+        screenModelScope.launchIO {
+            when (val result = convertDownloadToLocal.prepare(state.manga, state.source)) {
+                is ConvertDownloadToLocal.PrepareResult.Ready -> {
+                    updateSuccessState { it.copy(dialog = Dialog.ConvertToLocal(result)) }
+                }
+                ConvertDownloadToLocal.PrepareResult.AlreadyLocal -> Unit
+                ConvertDownloadToLocal.PrepareResult.ActiveDownload -> {
+                    snackbarHostState.showSnackbar(context.stringResource(KMR.strings.convert_to_local_active_download))
+                }
+                ConvertDownloadToLocal.PrepareResult.MergedUnsupported -> {
+                    snackbarHostState.showSnackbar(context.stringResource(KMR.strings.convert_to_local_merged_unsupported))
+                }
+                ConvertDownloadToLocal.PrepareResult.LocalDirUnavailable -> {
+                    snackbarHostState.showSnackbar(context.stringResource(KMR.strings.convert_to_local_local_dir_unavailable))
+                }
+                ConvertDownloadToLocal.PrepareResult.NoDownloads -> {
+                    snackbarHostState.showSnackbar(context.stringResource(KMR.strings.convert_to_local_no_downloads))
+                }
+            }
+        }
+    }
+
+    fun convertToLocal(
+        plan: ConvertDownloadToLocal.PrepareResult.Ready,
+        keepUndownloadedChapters: Boolean,
+        keepOriginal: Boolean,
+    ) {
+        screenModelScope.launchIO {
+            convertDownloadToLocal.execute(
+                plan = plan,
+                keepUndownloadedChapters = keepUndownloadedChapters,
+                keepOriginal = keepOriginal,
+                autoRenameOnConflict = true,
+            ).fold(
+                onSuccess = { summary ->
+                    updateSuccessState { it.copy(source = sourceManager.getOrStub(LocalSource.ID)) }
+                    snackbarHostState.showSnackbar(
+                        context.stringResource(
+                            if (summary.cleanupIncomplete) {
+                                KMR.strings.convert_to_local_success_cleanup_partial
+                            } else {
+                                KMR.strings.convert_to_local_success
+                            },
+                            summary.convertedChapters,
+                        ),
+                    )
+                },
+                onFailure = { error ->
+                    snackbarHostState.showSnackbar(
+                        context.stringResource(
+                            KMR.strings.convert_to_local_failed,
+                            error.message ?: context.stringResource(MR.strings.unknown_error),
+                        ),
+                    )
+                },
+            )
+        }
     }
     // KMK <--
 

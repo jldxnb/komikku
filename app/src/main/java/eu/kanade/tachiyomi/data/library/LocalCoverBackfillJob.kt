@@ -59,10 +59,21 @@ class LocalCoverBackfillJob(
             if (libraryBySource.isEmpty()) return Result.success()
 
             val mangaByDirNameBySource = libraryBySource.mapValues { (_, mangas) ->
-                mangas.associateBy { downloadProvider.getMangaDirName(it.ogTitle) }
+                buildMap {
+                    mangas.forEach { manga ->
+                        downloadProvider.getValidMangaDirNames(manga.ogTitle).forEach { dirName ->
+                            putIfAbsent(dirName, manga)
+                        }
+                    }
+                }
             }
-            val sourceIdsByDirName = libraryBySource.keys
-                .groupBy { downloadProvider.getSourceDirName(sourceManager.getOrStub(it)).lowercase(Locale.ROOT) }
+            val sourceIdsByDirName = buildMap<String, MutableSet<Long>> {
+                libraryBySource.keys.forEach { sourceId ->
+                    downloadProvider.getValidSourceDirNames(sourceManager.getOrStub(sourceId)).forEach { dirName ->
+                        getOrPut(dirName.lowercase(Locale.ROOT)) { mutableSetOf() }.add(sourceId)
+                    }
+                }
+            }
 
             var scanned = 0
             var written = 0
@@ -71,7 +82,11 @@ class LocalCoverBackfillJob(
                 .filter { it.isDirectory && !it.name.isNullOrBlank() }
                 .forEach { sourceDir ->
                     if (isStopped) return Result.failure()
-                    val sourceIds = sourceIdsByDirName[sourceDir.name!!.lowercase(Locale.ROOT)] ?: return@forEach
+                    val sourceIds = sourceIdsByDirName[sourceDir.name!!.lowercase(Locale.ROOT)].orEmpty().toMutableSet()
+                    downloadProvider.readSourceMeta(sourceDir)?.id?.let { metaId ->
+                        if (metaId in libraryBySource) sourceIds.add(metaId)
+                    }
+                    if (sourceIds.isEmpty()) return@forEach
                     sourceDir.listFiles().orEmpty()
                         .asSequence()
                         .filter { it.isDirectory && !it.name.isNullOrBlank() }

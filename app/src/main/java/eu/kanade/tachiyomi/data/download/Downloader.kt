@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
+import android.os.SystemClock
 import com.hippo.unifile.UniFile
 import eu.kanade.domain.chapter.model.toSChapter
 import eu.kanade.domain.manga.model.getComicInfo
@@ -13,6 +14,7 @@ import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.source.UnmeteredSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.DiskUtil.NOMEDIA_FILE
 import eu.kanade.tachiyomi.util.storage.saveTo
@@ -68,6 +70,7 @@ import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 /**
@@ -109,6 +112,10 @@ class Downloader(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var downloaderJob: Job? = null
+    // KMK -->
+    private val queueLock = Any()
+    private var lastStartRequestMs = 0L
+    // KMK <--
 
     /**
      * Whether the downloader is running.
@@ -129,18 +136,30 @@ class Downloader(
         }
     }
 
+    // KMK -->
+    fun hasActiveDownload(mangaId: Long): Boolean = synchronized(queueLock) {
+        queueState.value.any { it.manga.id == mangaId && it.status == Download.State.DOWNLOADING }
+    }
+    // KMK <--
+
     /**
      * Starts the downloader. It doesn't do anything if it's already running or there isn't anything
      * to download.
      *
      * @return true if the downloader is started, false otherwise.
      */
-    fun start(): Boolean {
+    fun start(): Boolean = synchronized(queueLock) {
         if (isRunning || queueState.value.isEmpty()) {
+            // KMK -->
+            if (!isRunning) {
+                lastStartRequestMs = 0L
+            }
+            // KMK <--
             return false
         }
 
         // KMK -->
+        lastStartRequestMs = 0L
         notifier.dismissPaused()
         // KMK <--
 
@@ -151,7 +170,7 @@ class Downloader(
 
         launchDownloaderJob()
 
-        return pending.isNotEmpty()
+        pending.isNotEmpty()
     }
 
     /**
@@ -159,6 +178,11 @@ class Downloader(
      */
     fun stop(reason: String? = null) {
         cancelDownloaderJob()
+        // KMK -->
+        synchronized(queueLock) {
+            lastStartRequestMs = 0L
+        }
+        // KMK <--
         queueState.value
             .filter { it.status == Download.State.DOWNLOADING }
             .forEach { it.status = Download.State.ERROR }
@@ -197,6 +221,12 @@ class Downloader(
         cancelDownloaderJob()
 
         internalClearQueue()
+        // KMK -->
+        synchronized(queueLock) {
+            isPaused = false
+            lastStartRequestMs = 0L
+        }
+        // KMK <--
         notifier.dismissProgress()
     }
 
@@ -260,9 +290,9 @@ class Downloader(
             if (download.status == Download.State.DOWNLOADED) {
                 removeFromQueue(download)
             }
-            if (areAllDownloadsFinished()) {
-                stop()
-            }
+            // KMK -->
+            stopIfAllFinished()
+            // KMK <--
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e)
@@ -270,6 +300,17 @@ class Downloader(
             stop()
         }
     }
+
+    // KMK -->
+    private fun stopIfAllFinished() {
+        val shouldStop = synchronized(queueLock) {
+            areAllDownloadsFinished()
+        }
+        if (shouldStop) {
+            stop()
+        }
+    }
+    // KMK <--
 
     /**
      * Destroys the downloader subscriptions.
@@ -295,47 +336,82 @@ class Downloader(
         if (source.id == MERGED_SOURCE_ID) return
         // KMK <--
 
-        val wasEmpty = queueState.value.isEmpty()
-        val chaptersToQueue = chapters.asSequence()
-            // Filter out those already downloaded.
-            .filter {
-                provider.findChapterDir(it.name, it.scanlator, it.url, /* SY --> */ manga.ogTitle /* SY <-- */, source) == null
+        // KMK -->
+        // Single directory listing instead of repeated SAF findFile() calls per chapter.
+        val existingNames = provider.getExistingChapterDirNames(manga.ogTitle, source)
+        val sortedChapters = chapters
+            .filter { chapter ->
+                provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url)
+                    .none { it in existingNames }
             }
-            // Add chapters to queue from the start.
             .sortedByDescending { it.sourceOrder }
-            // Filter out those already enqueued.
-            .filter { chapter -> queueState.value.none { it.chapter.id == chapter.id } }
-            // Create a download for each one.
-            .map { Download(source, manga, it) }
-            .toList()
 
-        if (chaptersToQueue.isNotEmpty()) {
-            addAllToQueue(chaptersToQueue)
+        if (sortedChapters.isEmpty()) return
 
-            // Start downloader if needed
-            if (autoStart && wasEmpty) {
-                val queuedDownloads = queueState.value.count { it.source !is UnmeteredSource }
-                val maxDownloadsFromSource = queueState.value
+        // Warn in log if multiple chapters collide on the same target folder name.
+        val nameGroups = sortedChapters.groupBy {
+            provider.getChapterDirName(it.name, it.scanlator, it.url)
+        }
+        nameGroups.filterValues { it.size > 1 }.forEach { (dirName, collided) ->
+            logcat(LogPriority.WARN) {
+                "Chapter dir name collision '$dirName' for ${manga.title} (${collided.size} chapters)"
+            }
+        }
+
+        val shouldStart: Boolean
+        val showQueueWarning: Boolean
+        synchronized(queueLock) {
+            val plan = DownloadQueuePlanner.planEnqueue(
+                currentQueue = queueState.value,
+                source = source,
+                manga = manga,
+                chaptersToQueue = sortedChapters,
+                autoStart = autoStart,
+                isRunning = isRunning,
+                isPaused = isPaused,
+            )
+            if (plan.replacedEntries.isNotEmpty()) {
+                store.addAll(plan.replacedEntries)
+            }
+            if (plan.addedEntries.isNotEmpty()) {
+                store.addAll(plan.addedEntries)
+            }
+            if (plan.replacedEntries.isNotEmpty() || plan.addedEntries.isNotEmpty()) {
+                _queueState.value = plan.updatedQueue
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            shouldStart = plan.shouldStart &&
+                (lastStartRequestMs == 0L || now - lastStartRequestMs > START_REQUEST_DEBOUNCE_MS)
+            if (shouldStart) {
+                lastStartRequestMs = now
+            }
+            showQueueWarning = shouldStart && plan.addedEntries.isNotEmpty() && run {
+                val queuedDownloads = _queueState.value.count { it.source !is UnmeteredSource }
+                val maxDownloadsFromSource = _queueState.value
                     .groupBy { it.source }
                     .filterKeys { it !is UnmeteredSource }
                     .maxOfOrNull { it.value.size }
                     ?: 0
-                if (
-                    queuedDownloads > DOWNLOADS_QUEUED_WARNING_THRESHOLD ||
+                queuedDownloads > DOWNLOADS_QUEUED_WARNING_THRESHOLD ||
                     maxDownloadsFromSource > CHAPTERS_PER_SOURCE_QUEUE_WARNING_THRESHOLD
-                ) {
-                    notifier.onWarning(
-                        context.stringResource(
-                            MR.strings.download_queue_size_warning,
-                            context.stringResource(MR.strings.app_name),
-                        ),
-                        WARNING_NOTIF_TIMEOUT_MS,
-                        NotificationHandler.openUrl(context, LibraryUpdateNotifier.HELP_WARNING_URL),
-                    )
-                }
-                DownloadJob.start(context)
             }
         }
+
+        if (shouldStart) {
+            if (showQueueWarning) {
+                notifier.onWarning(
+                    context.stringResource(
+                        MR.strings.download_queue_size_warning,
+                        context.stringResource(MR.strings.app_name),
+                    ),
+                    WARNING_NOTIF_TIMEOUT_MS,
+                    NotificationHandler.openUrl(context, LibraryUpdateNotifier.HELP_WARNING_URL),
+                )
+            }
+            DownloadJob.start(context)
+        }
+        // KMK <--
     }
 
     /**
@@ -371,7 +447,21 @@ class Downloader(
             download.chapter.scanlator,
             download.chapter.url,
         )
-        val tmpDir = mangaDir.createDirectory(chapterDirname + TMP_DIR_SUFFIX)!!
+        // KMK -->
+        val tmpDir = mangaDir.createDirectory(chapterDirname + TMP_DIR_SUFFIX) ?: run {
+            download.status = Download.State.ERROR
+            notifier.onError(
+                context.stringResource(
+                    MR.strings.storage_failed_to_create_directory,
+                    "$chapterDirname$TMP_DIR_SUFFIX",
+                ),
+                download.chapter.name,
+                download.manga.title,
+                download.manga.id,
+            )
+            return
+        }
+        // KMK <--
 
         try {
             // If the page list already exists, start from the file
@@ -407,11 +497,30 @@ class Downloader(
                     // Fetch image URL if necessary
                     if (page.imageUrl.isNullOrEmpty()) {
                         page.status = Page.State.LoadPage
-                        try {
-                            page.imageUrl = download.source.getImageUrl(page)
-                        } catch (e: Throwable) {
-                            page.status = Page.State.Error(e)
+                        // KMK -->
+                        var lastError: Throwable? = null
+                        for (attempt in 0..2) {
+                            try {
+                                page.imageUrl = download.source.getImageUrl(page)
+                                lastError = null
+                                break
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                lastError = e
+                                if (attempt < 2) {
+                                    delay((1L shl attempt) * 1000L)
+                                }
+                            }
                         }
+                        if (lastError != null) {
+                            logcat(LogPriority.ERROR, lastError) {
+                                "Failed to get image URL for ${download.chapter.name} page ${page.number}"
+                            }
+                            page.status = Page.State.Error(lastError)
+                            notifier.onError(lastError.message, download.chapter.name, download.manga.title, download.manga.id)
+                        }
+                        // KMK <--
                     }
 
                     withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver) }
@@ -442,14 +551,17 @@ class Downloader(
             if (downloadPreferences.saveChaptersAsCBZ.get()) {
                 archiveChapter(mangaDir, chapterDirname, tmpDir)
             } else {
-                tmpDir.renameTo(chapterDirname)
+                // KMK -->
+                DiskUtil.createNoMediaFile(tmpDir, context)
+                if (!tmpDir.renameTo(chapterDirname)) {
+                    throw IOException("Failed to finalize chapter directory: $chapterDirname")
+                }
+                // KMK <--
             }
             cache.addChapter(chapterDirname, mangaDir, download.manga)
             // KMK -->
             LocalCoverStore.backfillFromCache(download.manga, mangaDir)
             // KMK <--
-
-            DiskUtil.createNoMediaFile(tmpDir, context)
 
             download.status = Download.State.DOWNLOADED
         } catch (error: Throwable) {
@@ -470,7 +582,7 @@ class Downloader(
      */
     private suspend fun getOrDownloadImage(page: Page, download: Download, tmpDir: UniFile, dataSaver: DataSaver) {
         // If the image URL is empty, do nothing
-        if (page.imageUrl == null) {
+        if (page.imageUrl.isNullOrEmpty()) {
             return
         }
 
@@ -496,7 +608,7 @@ class Downloader(
             }
 
             // When the page is ready, set page path, progress (just in case) and status
-            splitTallImageIfNeeded(page, tmpDir)
+            splitTallImageIfNeeded(page, tmpDir, digitCount)
 
             page.uri = file.uri
             page.progress = 100
@@ -533,7 +645,11 @@ class Downloader(
             try {
                 response.body.source().saveTo(file.openOutputStream())
                 val extension = getImageExtension(response, file)
-                file.renameTo("$filename.$extension")
+                // KMK -->
+                if (!file.renameTo("$filename.$extension")) {
+                    throw IOException("Failed to rename downloaded page to $filename.$extension")
+                }
+                // KMK <--
             } catch (e: Exception) {
                 response.close()
                 file.delete()
@@ -571,7 +687,12 @@ class Downloader(
             }
         }
         val extension = ImageUtil.findImageType(cacheFile.inputStream()) ?: return tmpFile
-        tmpFile.renameTo("$filename.${extension.extension}")
+        // KMK -->
+        if (!tmpFile.renameTo("$filename.${extension.extension}")) {
+            tmpFile.delete()
+            throw IOException("Failed to rename cached page to $filename.${extension.extension}")
+        }
+        // KMK <--
         cacheFile.delete()
         return tmpFile
     }
@@ -588,11 +709,13 @@ class Downloader(
         return ImageUtil.getExtensionFromMimeType(mime) { file.openInputStream() }
     }
 
-    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
+    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile, digitCount: Int = 3) {
         if (!downloadPreferences.splitTallImages.get()) return
 
         try {
-            val filenamePrefix = "%03d".format(Locale.ENGLISH, page.number)
+            // KMK -->
+            val filenamePrefix = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
+            // KMK <--
             val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
                 ?: error(context.stringResource(MR.strings.download_notifier_split_page_not_found, page.number))
 
@@ -656,11 +779,22 @@ class Downloader(
         val zip = mangaDir.createFile("$dirname.cbz$TMP_DIR_SUFFIX")
         if (zip?.isFile != true) throw Exception("Failed to create CBZ file for downloaded chapter")
         ZipWriter(context, zip, /* SY --> */ encrypt /* SY <-- */).use { writer ->
-            tmpDir.listFiles()?.forEach { file ->
-                writer.write(file)
-            }
+            // KMK -->
+            tmpDir.listFiles().orEmpty()
+                .sortedWith { f1, f2 ->
+                    f1.name.orEmpty().compareToCaseInsensitiveNaturalOrder(f2.name.orEmpty())
+                }
+                .forEach { file ->
+                    writer.write(file)
+                }
+            // KMK <--
         }
-        zip.renameTo("$dirname.cbz")
+        // KMK -->
+        if (!zip.renameTo("$dirname.cbz")) {
+            zip.delete()
+            throw Exception("Failed to finalize CBZ file for downloaded chapter")
+        }
+        // KMK <--
         tmpDir.delete()
     }
 
@@ -705,36 +839,46 @@ class Downloader(
     }
 
     private fun addAllToQueue(downloads: List<Download>) {
-        _queueState.update {
-            downloads.forEach { download ->
+        // KMK -->
+        synchronized(queueLock) {
+            val uniqueDownloads = DownloadQueuePlanner.deduplicateToAdd(queueState.value, downloads)
+            if (uniqueDownloads.isEmpty()) return
+            uniqueDownloads.forEach { download ->
                 download.status = Download.State.QUEUE
             }
-            store.addAll(downloads)
-            it + downloads
+            store.addAll(uniqueDownloads)
+            _queueState.update { it + uniqueDownloads }
         }
+        // KMK <--
     }
 
     private fun removeFromQueue(download: Download) {
-        _queueState.update {
+        // KMK -->
+        synchronized(queueLock) {
             store.remove(download)
             if (download.status == Download.State.DOWNLOADING || download.status == Download.State.QUEUE) {
                 download.status = Download.State.NOT_DOWNLOADED
             }
-            it - download
+            _queueState.update { it - download }
         }
+        // KMK <--
     }
 
     private inline fun removeFromQueueIf(predicate: (Download) -> Boolean) {
-        _queueState.update { queue ->
-            val downloads = queue.filter { predicate(it) }
+        // KMK -->
+        synchronized(queueLock) {
+            val queue = _queueState.value
+            val downloads = queue.filter(predicate)
+            if (downloads.isEmpty()) return
             store.removeAll(downloads)
             downloads.forEach { download ->
                 if (download.status == Download.State.DOWNLOADING || download.status == Download.State.QUEUE) {
                     download.status = Download.State.NOT_DOWNLOADED
                 }
             }
-            queue - downloads.toSet()
+            _queueState.value = queue - downloads.toSet()
         }
+        // KMK <--
     }
 
     fun removeFromQueue(chapters: List<Chapter>) {
@@ -747,15 +891,17 @@ class Downloader(
     }
 
     private fun internalClearQueue() {
-        _queueState.update {
-            it.forEach { download ->
+        // KMK -->
+        synchronized(queueLock) {
+            _queueState.value.forEach { download ->
                 if (download.status == Download.State.DOWNLOADING || download.status == Download.State.QUEUE) {
                     download.status = Download.State.NOT_DOWNLOADED
                 }
             }
             store.clear()
-            emptyList()
+            _queueState.value = emptyList()
         }
+        // KMK <--
     }
 
     fun updateQueue(downloads: List<Download>) {
@@ -781,6 +927,9 @@ class Downloader(
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
         const val CHAPTERS_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 15
         private const val DOWNLOADS_QUEUED_WARNING_THRESHOLD = 30
+        // KMK -->
+        private const val START_REQUEST_DEBOUNCE_MS = 2_000L
+        // KMK <--
     }
 }
 

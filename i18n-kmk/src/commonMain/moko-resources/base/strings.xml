@@ -247,4 +247,25 @@
     <!-- Local cover files -->
     <string name="pref_backfill_local_covers">Backfill local cover files</string>
     <string name="pref_backfill_local_covers_started">Backfilling local cover files…</string>
+    <!-- Convert downloaded manga to local source -->
+    <string name="action_convert_to_local">Convert to local source</string>
+    <string name="convert_to_local_title">Convert to local source</string>
+    <string name="convert_to_local_summary">Copies %1$d of %2$d downloaded chapters into the local source folder while keeping reading progress, categories, history, tracking and metadata.</string>
+    <string name="convert_to_local_keep_original">Keep original download files</string>
+    <string name="convert_to_local_keep_original_hint">Recommended for safety. Original files stay in downloads/ until you confirm the local entry works and delete them manually.</string>
+    <string name="convert_to_local_keep_undownloaded">Keep undownloaded chapter records</string>
+    <string name="convert_to_local_keep_undownloaded_hint">Preserves read history for chapters not downloaded locally. Refreshing chapters later may remove them.</string>
+    <string name="convert_to_local_progress_warning">%1$d undownloaded chapters have reading progress or bookmarks. Removing them will delete their history.</string>
+    <string name="convert_to_local_shared_source_warning">%1$d chapters matched the same downloaded file and were skipped to avoid duplicating pages.</string>
+    <string name="convert_to_local_conflict_warning">A folder or local entry named "%1$s" already exists. Converting will save under a unique renamed folder instead of overwriting it.</string>
+    <string name="convert_to_local_sync_warning">If cloud sync is enabled, this entry will sync as a local source manga.</string>
+    <string name="convert_to_local_confirm">Convert</string>
+    <string name="convert_to_local_confirm_rename">Convert with new name</string>
+    <string name="convert_to_local_success">Converted to local source (%1$d chapters).</string>
+    <string name="convert_to_local_success_cleanup_partial">Converted to local source (%1$d chapters). Some original files could not be removed.</string>
+    <string name="convert_to_local_failed">Failed to convert to local source: %1$s</string>
+    <string name="convert_to_local_no_downloads">No downloaded chapters found to convert.</string>
+    <string name="convert_to_local_active_download">Finish or cancel active downloads for this manga before converting.</string>
+    <string name="convert_to_local_merged_unsupported">Merged manga and its entries cannot be converted to local source directly.</string>
+    <string name="convert_to_local_local_dir_unavailable">Local source directory is unavailable.</string>
 </resources>

@@ -108,8 +108,7 @@ class ChapterLoader(
                 val mangaReference = mergedReferences.firstOrNull {
                     it.mangaId == chapter.chapter.manga_id
                 } ?: error("Merge reference null")
-                val source = sourceManager.get(mangaReference.mangaSourceId)
-                    ?: error("Source ${mangaReference.mangaSourceId} was null")
+                val source = /* KMK --> */ sourceManager.getOrStub(mangaReference.mangaSourceId) /* KMK <-- */
                 val manga = mergedManga?.get(chapter.chapter.manga_id) ?: error("Manga for merged chapter was null")
                 val isMergedMangaDownloaded = downloadManager.isChapterDownloaded(
                     chapterName = chapter.chapter.name,
@@ -135,6 +134,9 @@ class ChapterLoader(
                             is Format.Epub -> EpubPageLoader(format.file.epubReader(context))
                         }
                     }
+                    // KMK -->
+                    source is StubSource -> error(context.stringResource(MR.strings.source_not_installed, source.toString()))
+                    // KMK <--
                     else -> error(context.stringResource(MR.strings.loader_not_implemented_error))
                 }
             }

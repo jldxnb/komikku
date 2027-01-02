@@ -43,6 +43,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.library.LocalCoverBackfillJob
 import eu.kanade.tachiyomi.data.library.MetadataUpdateJob
 import eu.kanade.tachiyomi.data.updater.AppUpdateDownloadJob
@@ -95,6 +96,7 @@ import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetAllManga
 import tachiyomi.domain.manga.interactor.ResetViewerFlags
+import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.release.service.AppUpdatePolicy
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
@@ -634,20 +636,45 @@ object SettingsAdvancedScreen : SearchableSettings {
                         val mangaList = Injekt.get<GetAllManga>().await()
                         val downloadManager: DownloadManager = Injekt.get()
                         var foldersCleared = 0
-                        Injekt.get<SourceManager>().getOnlineSources().forEach { source ->
-                            val mangaFolders = downloadManager.getMangaFolders(source)
-                            val sourceManga = mangaList
-                                .asSequence()
-                                .filter { it.source == source.id }
-                                .map { it to DiskUtil.buildValidFilename(it.ogTitle) }
-                                .toList()
+                        // KMK -->
+                        // Include StubSources, match both new shortened and legacy 240-byte folder names,
+                        // and collect valid names across every source sharing a directory so legacy or
+                        // uninstalled-source downloads are never deleted as orphans.
+                        val downloadProvider: DownloadProvider = Injekt.get()
+                        val sourceManager = Injekt.get<SourceManager>()
+                        val allSources = (sourceManager.getOnlineSources() + sourceManager.getStubSources())
+                            .distinctBy { it.id }
+                        val sourcesByDirUri = allSources
+                            .mapNotNull { source ->
+                                val dir = downloadProvider.findSourceDir(source) ?: return@mapNotNull null
+                                dir.uri to (source to dir)
+                            }
+                            .groupBy({ it.first }, { it.second })
+
+                        sourcesByDirUri.values.forEach { sharedSources ->
+                            val representativeSource = sharedSources.first().first
+                            val sharedSourceIds = sharedSources.mapTo(HashSet()) { it.first.id }
+                            val mangaFolders = downloadManager.getMangaFolders(representativeSource)
+                            val sourceMangaByDirName = buildMap<String, MutableList<Manga>> {
+                                mangaList.asSequence()
+                                    .filter { it.source in sharedSourceIds }
+                                    .forEach { manga ->
+                                        downloadProvider.getValidMangaDirNames(manga.ogTitle).forEach { dirName ->
+                                            getOrPut(dirName) { mutableListOf() }.add(manga)
+                                        }
+                                    }
+                            }
 
                             mangaFolders.forEach mangaFolder@{ mangaFolder ->
-                                val manga =
-                                    sourceManga.find { (_, folderName) ->
-                                        folderName == mangaFolder.name
-                                    }?.first
-                                if (manga == null) {
+                                val folderName = mangaFolder.name
+                                if (!mangaFolder.isDirectory ||
+                                    folderName.isNullOrBlank() ||
+                                    folderName == DownloadProvider.SOURCE_META_FILE
+                                ) {
+                                    return@mangaFolder
+                                }
+                                val matchedMangas = sourceMangaByDirName[folderName]
+                                if (matchedMangas.isNullOrEmpty()) {
                                     // download is orphaned delete it
                                     foldersCleared += 1 + (
                                         mangaFolder.listFiles()
@@ -655,17 +682,22 @@ object SettingsAdvancedScreen : SearchableSettings {
                                         )
                                     mangaFolder.delete()
                                 } else {
-                                    val chapterList = Injekt.get<GetChaptersByMangaId>().await(manga.id)
-                                    foldersCleared += downloadManager.cleanupChapters(
-                                        chapterList,
-                                        manga,
-                                        source,
-                                        removeRead,
-                                        removeNonFavorite,
-                                    )
+                                    matchedMangas.forEach { manga ->
+                                        val mangaSource = sharedSources.firstOrNull { it.first.id == manga.source }?.first
+                                            ?: representativeSource
+                                        val chapterList = Injekt.get<GetChaptersByMangaId>().await(manga.id)
+                                        foldersCleared += downloadManager.cleanupChapters(
+                                            chapterList,
+                                            manga,
+                                            mangaSource,
+                                            removeRead,
+                                            removeNonFavorite,
+                                        )
+                                    }
                                 }
                             }
                         }
+                        // KMK <--
                         withUIContext {
                             val cleanupString =
                                 if (foldersCleared == 0) {

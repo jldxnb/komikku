@@ -2,23 +2,30 @@ package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.coil.LocalCoverStore
 import eu.kanade.tachiyomi.source.Source
-import eu.kanade.tachiyomi.util.lang.Hash.md5
-import eu.kanade.tachiyomi.util.storage.DiskUtil
+import exh.log.xLogE
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.displayablePath
+import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.core.metadata.comicinfo.COMIC_INFO_FILE
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.source.model.StubSource
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.i18n.MR
+import tachiyomi.source.local.LocalSource
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * This class is used to provide the directories where the downloads should be saved.
@@ -38,6 +45,11 @@ class DownloadProvider(
     private val downloadsDir: UniFile?
         get() = storageManager.getDownloadsDirectory()
 
+    // KMK -->
+    private val sourceMetaDirCache = ConcurrentHashMap<Long, String>()
+    private val sourceMetaWritten = ConcurrentHashMap.newKeySet<Long>()
+    // KMK <--
+
     /**
      * Returns the download directory for a manga. For internal use only.
      *
@@ -53,25 +65,35 @@ class DownloadProvider(
             )
         }
 
-        val sourceDirName = getSourceDirName(source)
-        val sourceDir = downloadsDir.createDirectory(sourceDirName)
-        if (sourceDir == null) {
-            val displayablePath = downloadsDir.displayablePath + "/$sourceDirName"
-            logcat(LogPriority.ERROR) { "Failed to create source download directory: $displayablePath" }
-            return Result.failure(
-                IOException(context.stringResource(MR.strings.storage_failed_to_create_directory, displayablePath)),
-            )
+        // KMK -->
+        // Prefer an existing folder (legacy or new name) before creating a new shortened directory
+        // so partially downloaded manga never split across two folders.
+        val sourceDir = findSourceDir(source) ?: run {
+            val sourceDirName = getSourceDirName(source)
+            downloadsDir.createDirectory(sourceDirName) ?: run {
+                val displayablePath = downloadsDir.displayablePath + "/$sourceDirName"
+                logcat(LogPriority.ERROR) { "Failed to create source download directory: $displayablePath" }
+                return Result.failure(
+                    IOException(context.stringResource(MR.strings.storage_failed_to_create_directory, displayablePath)),
+                )
+            }
         }
+        writeSourceMetaIfMissing(sourceDir, source)
 
-        val mangaDirName = getMangaDirName(mangaTitle)
-        val mangaDir = sourceDir.createDirectory(mangaDirName)
-        if (mangaDir == null) {
-            val displayablePath = sourceDir.displayablePath + "/$mangaDirName"
-            logcat(LogPriority.ERROR) { "Failed to create manga download directory: $displayablePath" }
-            return Result.failure(
-                IOException(context.stringResource(MR.strings.storage_failed_to_create_directory, displayablePath)),
-            )
+        val existingMangaDir = getValidMangaDirNames(mangaTitle).asSequence()
+            .mapNotNull { sourceDir.findFile(it)?.takeIf { file -> file.isDirectory } }
+            .firstOrNull()
+        val mangaDir = existingMangaDir ?: run {
+            val mangaDirName = getMangaDirName(mangaTitle)
+            sourceDir.createDirectory(mangaDirName) ?: run {
+                val displayablePath = sourceDir.displayablePath + "/$mangaDirName"
+                logcat(LogPriority.ERROR) { "Failed to create manga download directory: $displayablePath" }
+                return Result.failure(
+                    IOException(context.stringResource(MR.strings.storage_failed_to_create_directory, displayablePath)),
+                )
+            }
         }
+        // KMK <--
 
         return Result.success(mangaDir)
     }
@@ -83,13 +105,65 @@ class DownloadProvider(
      */
     fun findSourceDir(source: Source): UniFile? {
         // KMK -->
-        return if (source.isLocal()) {
-            storageManager.getLocalSourceDirectory()
-        } else {
-            // KMK <--
-            downloadsDir?.findFile(getSourceDirName(source))
+        if (source.isLocal()) {
+            return storageManager.getLocalSourceDirectory()
+        }
+        val root = downloadsDir ?: return null
+        getValidSourceDirNames(source).asSequence()
+            .mapNotNull { root.findFile(it)?.takeIf { file -> file.isDirectory } }
+            .firstOrNull()
+            ?.let { return it }
+
+        if (source is StubSource) {
+            sourceMetaDirCache[source.id]?.let { cachedName ->
+                root.findFile(cachedName)?.takeIf { it.isDirectory }?.let { return it }
+                sourceMetaDirCache.remove(source.id)
+            }
+            root.listFiles().orEmpty()
+                .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                .forEach { dir ->
+                    val meta = readSourceMeta(dir) ?: return@forEach
+                    sourceMetaDirCache[meta.id] = dir.name!!
+                    if (meta.id == source.id) {
+                        return dir
+                    }
+                }
+        }
+        return null
+        // KMK <--
+    }
+
+    // KMK -->
+    private fun writeSourceMetaIfMissing(sourceDir: UniFile, source: Source) {
+        if (source.isLocal() || source is StubSource) return
+        if (!sourceMetaWritten.add(source.id)) return
+        try {
+            if (sourceDir.findFile(SOURCE_META_FILE) != null) return
+            val meta = SourceMeta(id = source.id, name = source.name, lang = source.lang)
+            val file = sourceDir.createFile(SOURCE_META_FILE) ?: run {
+                sourceMetaWritten.remove(source.id)
+                return
+            }
+            file.openOutputStream().use { output ->
+                output.write(sourceMetaJson.encodeToString(SourceMeta.serializer(), meta).toByteArray())
+            }
+        } catch (e: Exception) {
+            sourceMetaWritten.remove(source.id)
+            xLogE("Failed to write $SOURCE_META_FILE for ${source.name}", e)
         }
     }
+
+    internal fun readSourceMeta(sourceDir: UniFile): SourceMeta? {
+        return try {
+            val file = sourceDir.findFile(SOURCE_META_FILE)?.takeIf { it.isFile } ?: return null
+            file.openInputStream().use { input ->
+                sourceMetaJson.decodeFromString(SourceMeta.serializer(), input.readBytes().decodeToString())
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+    // KMK <--
 
     /**
      * Returns the download directory for a manga if it exists.
@@ -98,8 +172,12 @@ class DownloadProvider(
      * @param source the source of the manga.
      */
     fun findMangaDir(mangaTitle: String, source: Source): UniFile? {
-        val sourceDir = findSourceDir(source)
-        return sourceDir?.findFile(getMangaDirName(mangaTitle))
+        val sourceDir = findSourceDir(source) ?: return null
+        // KMK -->
+        return getValidMangaDirNames(mangaTitle).asSequence()
+            .mapNotNull { sourceDir.findFile(it)?.takeIf { file -> file.isDirectory } }
+            .firstOrNull()
+        // KMK <--
     }
 
     /**
@@ -117,11 +195,36 @@ class DownloadProvider(
         mangaTitle: String,
         source: Source,
     ): UniFile? {
-        val mangaDir = findMangaDir(mangaTitle, source)
-        return getValidChapterDirNames(chapterName, chapterScanlator, chapterUrl).asSequence()
-            .mapNotNull { mangaDir?.findFile(it) }
+        val mangaDir = findMangaDir(mangaTitle, source) ?: return null
+        val candidates = getValidChapterDirNames(chapterName, chapterScanlator, chapterUrl)
+        // KMK -->
+        // On SAF trees each findFile() scans the parent directory over Binder IPC, so list once.
+        if (mangaDir.uri.scheme != "file") {
+            val filesByName = mangaDir.listFiles().orEmpty()
+                .mapNotNull { file -> file.name?.let { it to file } }
+                .toMap()
+            return candidates.firstNotNullOfOrNull { filesByName[it] }
+        }
+        // KMK <--
+        return candidates.asSequence()
+            .mapNotNull { mangaDir.findFile(it) }
             .firstOrNull()
     }
+
+    // KMK -->
+    /**
+     * Returns all non-temporary entry names currently inside a manga's download folder in a single
+     * directory listing, avoiding repeated SAF IPC calls when queueing many chapters.
+     */
+    fun getExistingChapterDirNames(mangaTitle: String, source: Source): Set<String> {
+        val mangaDir = findMangaDir(mangaTitle, source) ?: return emptySet()
+        return mangaDir.listFiles().orEmpty()
+            .mapNotNullTo(HashSet()) { file ->
+                val name = file.name ?: return@mapNotNullTo null
+                if (name.endsWith(Downloader.TMP_DIR_SUFFIX)) null else name
+            }
+    }
+    // KMK <--
 
     /**
      * Returns a list of downloaded directories for the chapters that exist.
@@ -154,7 +257,8 @@ class DownloadProvider(
 
     // SY -->
     /**
-     * Returns a list of all files in manga directory
+     * Returns a list of all files in manga directory that do not match any chapter or preserved
+     * metadata/cover file.
      *
      * @param chapters the chapters to query.
      * @param manga the manga of the chapter.
@@ -166,14 +270,21 @@ class DownloadProvider(
         source: Source,
     ): List<UniFile> {
         val mangaDir = findMangaDir(/* SY --> */ manga.ogTitle /* SY <-- */, source) ?: return emptyList()
-        return mangaDir.listFiles().orEmpty().asList().filter {
-            chapters.find { chp ->
-                getValidChapterDirNames(chp.name, chp.scanlator, chp.url).any { dir ->
-                    mangaDir.findFile(dir) != null
-                }
-            } == null ||
-                it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true
+        // KMK -->
+        val validNames = chapters.flatMapTo(HashSet()) { chapter ->
+            getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url)
         }
+        return mangaDir.listFiles().orEmpty().filter { file ->
+            val name = file.name ?: return@filter false
+            when {
+                name.endsWith(Downloader.TMP_DIR_SUFFIX) -> true
+                name.startsWith('.') -> false
+                file.isFile && (name == COMIC_INFO_FILE || name == LocalSource.COMIC_INFO_ARCHIVE) -> false
+                file.isFile && LocalCoverStore.isCoverFileName(name) && ImageUtil.isImage(name) -> false
+                else -> name !in validNames
+            }
+        }
+        // KMK <--
     }
     // SY <--
 
@@ -183,11 +294,27 @@ class DownloadProvider(
      * @param source the source to query.
      */
     fun getSourceDirName(source: Source): String {
-        return DiskUtil.buildValidFilename(
-            source.toString(),
+        // KMK -->
+        return DownloadNaming.sourceDirName(
+            sourceString = source.toString(),
             disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
         )
+        // KMK <--
     }
+
+    // KMK -->
+    fun getValidSourceDirNames(source: Source): List<String> {
+        return buildList {
+            addAll(
+                DownloadNaming.validSourceDirNames(
+                    sourceString = source.toString(),
+                    disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
+                ),
+            )
+            add(source.id.toString())
+        }.distinct()
+    }
+    // KMK <--
 
     /**
      * Returns the download directory name for a manga.
@@ -195,11 +322,22 @@ class DownloadProvider(
      * @param mangaTitle the title of the manga to query.
      */
     fun getMangaDirName(mangaTitle: String): String {
-        return DiskUtil.buildValidFilename(
-            mangaTitle,
+        // KMK -->
+        return DownloadNaming.mangaDirName(
+            mangaTitle = mangaTitle,
+            disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
+        )
+        // KMK <--
+    }
+
+    // KMK -->
+    fun getValidMangaDirNames(mangaTitle: String): List<String> {
+        return DownloadNaming.validMangaDirNames(
+            mangaTitle = mangaTitle,
             disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
         )
     }
+    // KMK <--
 
     /**
      * Returns the chapter directory name for a chapter.
@@ -217,70 +355,15 @@ class DownloadProvider(
         includeChapterUrlHash: Boolean = downloadPreferences.includeChapterUrlHash.get(),
         // SY <--
     ): String {
-        var dirName = sanitizeChapterName(chapterName)
-        if (!chapterScanlator.isNullOrBlank()) {
-            dirName = chapterScanlator + "_" + dirName
-        }
-        // Subtract 7 bytes for hash and underscore, 4 bytes for .cbz
-        dirName = DiskUtil.buildValidFilename(dirName, DiskUtil.MAX_FILE_NAME_BYTES - 11, disallowNonAsciiFilenames)
-        /* SY --> */ if (includeChapterUrlHash) /* SY <-- */ dirName += "_" + md5(chapterUrl).take(6)
-        return dirName
-    }
-
-    /**
-     * Returns list of names that might have been previously used as
-     * the directory name for a chapter.
-     * Add to this list if naming pattern ever changes.
-     *
-     * @param chapterName the name of the chapter to query.
-     * @param chapterScanlator scanlator of the chapter to query.
-     * @param chapterUrl url of the chapter to query.
-     */
-    private fun getLegacyChapterDirNames(
-        chapterName: String,
-        chapterScanlator: String?,
-        chapterUrl: String,
-    ): List<String> {
-        val sanitizedChapterName = sanitizeChapterName(chapterName)
-        val chapterNameV1 = DiskUtil.buildValidFilename(
-            when {
-                !chapterScanlator.isNullOrBlank() -> "${chapterScanlator}_$sanitizedChapterName"
-                else -> sanitizedChapterName
-            },
+        // KMK -->
+        return DownloadNaming.chapterDirName(
+            chapterName = chapterName,
+            chapterScanlator = chapterScanlator,
+            chapterUrl = chapterUrl,
+            disallowNonAscii = disallowNonAsciiFilenames,
+            includeChapterUrlHash = includeChapterUrlHash,
         )
-
-        // Get the filename that would be generated if the user were
-        // using the other value for the disallow non-ASCII or non-hash
-        // filenames setting. This ensures that chapters downloaded
-        // before the user changed the setting can still be found.
-        val otherChapterDirName =
-            getChapterDirName(
-                chapterName,
-                chapterScanlator,
-                chapterUrl,
-                !libraryPreferences.disallowNonAsciiFilenames.get(),
-                // SY -->
-                !downloadPreferences.includeChapterUrlHash.get(),
-                // SY <--
-            )
-
-        return buildList(2) {
-            // Chapter name without hash (unable to handle duplicate
-            // chapter names)
-            add(chapterNameV1)
-            add(otherChapterDirName)
-        }
-    }
-
-    /**
-     * Return the new name for the chapter (in case it's empty or blank)
-     *
-     * @param chapterName the name of the chapter
-     */
-    private fun sanitizeChapterName(chapterName: String): String {
-        return chapterName.ifBlank {
-            "Chapter"
-        }
+        // KMK <--
     }
 
     fun isChapterDirNameChanged(oldChapter: Chapter, newChapter: Chapter): Boolean {
@@ -296,20 +379,28 @@ class DownloadProvider(
      * @param chapterUrl the unique URL of the chapter.
      */
     fun getValidChapterDirNames(chapterName: String, chapterScanlator: String?, chapterUrl: String): List<String> {
-        val chapterDirName = getChapterDirName(chapterName, chapterScanlator, chapterUrl)
-        val legacyChapterDirNames = getLegacyChapterDirNames(chapterName, chapterScanlator, chapterUrl)
-
-        return buildList {
-            // Folder of images
-            add(chapterDirName)
-            // Archived chapters
-            add("$chapterDirName.cbz")
-
-            // any legacy names
-            legacyChapterDirNames.forEach {
-                add(it)
-                add("$it.cbz")
-            }
-        }
+        // KMK -->
+        return DownloadNaming.validChapterDirNames(
+            chapterName = chapterName,
+            chapterScanlator = chapterScanlator,
+            chapterUrl = chapterUrl,
+            disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
+            includeChapterUrlHash = downloadPreferences.includeChapterUrlHash.get(),
+        )
+        // KMK <--
     }
+
+    // KMK -->
+    @Serializable
+    internal data class SourceMeta(
+        val id: Long,
+        val name: String,
+        val lang: String,
+    )
+
+    companion object {
+        internal const val SOURCE_META_FILE = ".source_meta"
+        private val sourceMetaJson = Json { ignoreUnknownKeys = true }
+    }
+    // KMK <--
 }

@@ -1,6 +1,7 @@
 package eu.kanade.domain
 
 import eu.kanade.domain.extension.interactor.RefreshExtensionStores
+import eu.kanade.domain.manga.interactor.ConvertDownloadToLocal
 import tachiyomi.data.libraryUpdateError.LibraryUpdateErrorRepositoryImpl
 import tachiyomi.data.libraryUpdateError.LibraryUpdateErrorWithRelationsRepositoryImpl
 import tachiyomi.data.libraryUpdateErrorMessage.LibraryUpdateErrorMessageRepositoryImpl
@@ -39,5 +40,6 @@ class KMKDomainModule : InjektModule {
         addFactory { InsertLibraryUpdateErrors(get()) }
 
         addFactory { RefreshExtensionStores(get(), get()) }
+        addFactory { ConvertDownloadToLocal(get(), get(), get(), get(), get(), get(), get(), get()) }
     }
 }
