@@ -18,9 +18,10 @@ name: KMK Release
 #      `git tag -f` 强制指向构建 commit 并推送，发布后再校验远端 tag。
 #   2. 已发布的 release 绝不被覆盖：release 已存在时，定时/手动运行直接跳过；
 #      force=true 会被拒绝（正式 tag 与测试 tag 一视同仁），必须先人工删除 release 与 tag；
-#      指定了尚未发布过的 release_tag 的测试构建一律标为 prerelease。
-#   3. APK 内嵌的 BuildConfig.COMMIT_SHA 必须等于本次构建 commit，versionName 必须等于
-#      上游 tag 的版本号（v* tag），否则发布前直接失败。
+#      四段式小版本 tag（kmk-v<上游版本>.<N>，N >= 1，如 kmk-v1.14.3.1）作为正式版发布
+#      （prerelease=false，并注入 -Pkmk-version-name），其余自定义 release_tag 一律标为 prerelease。
+#   3. APK 内嵌的 BuildConfig.COMMIT_SHA 必须等于本次构建 commit；versionName 必须等于
+#      上游 tag 版本号（默认发布）或 release_tag 对应的四段版本号（小版本发布），否则发布前直接失败。
 
 on:
   schedule:
@@ -36,7 +37,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: '（测试用）覆盖发布 tag，例如 kmk-v1.14.2-test；留空 = kmk-<上游 tag>。非默认 tag 一律发布为 prerelease'
+        description: '覆盖发布 tag：留空 = kmk-<上游 tag>；四段式 kmk-<上游 tag>.<N>（N>=1，如 kmk-v1.14.3.1）发布为正式版（prerelease=false）；其它值一律为 prerelease'
         required: false
         default: ''
   push:
@@ -149,10 +150,30 @@ jobs:
               ;;
           esac
 
-          # 非默认 release_tag 视为测试构建，一律 prerelease。
+          # 区分三类发布：
+          #   1) 默认正式版：release_tag == kmk-<上游 tag> -> prerelease=false，沿用上游 versionName。
+          #   2) 四段式小版本正式版：kmk-v<X>.<Y>.<Z>.<N>（N >= 1，拒绝 .0 与上游三段相等）->
+          #      prerelease=false，构建时注入 -Pkmk-version-name=<X>.<Y>.<Z>.<N>，保持上游 versionCode。
+          #   3) 其它自定义 release_tag -> 测试构建，一律 prerelease=true。
+          is_hotfix=false
           prerelease=false
+          expected_version="${tag#v}"
+          asset_tag="$tag"
           if [ "$release_tag" != "$default_release_tag" ]; then
-            prerelease=true
+            prefix="${default_release_tag}."
+            if [[ "$release_tag" == "$prefix"* ]]; then
+              suffix="${release_tag#"$prefix"}"
+              if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$suffix" =~ ^[1-9][0-9]*$ ]]; then
+                is_hotfix=true
+                prerelease=false
+                expected_version="${release_tag#kmk-v}"
+                asset_tag="${release_tag#kmk-}"
+              else
+                prerelease=true
+              fi
+            else
+              prerelease=true
+            fi
           fi
 
           # 已发布的 release 绝不被覆盖（无论是正式 tag 还是测试 tag）：
@@ -164,7 +185,7 @@ jobs:
               skip=true
             else
               echo "::error::拒绝覆盖已发布的 release $release_tag（已存在的正式/测试 release 都不会被原地覆盖）。"
-              echo "::error::如确需重建：请先在 GitHub 上删除该 release 及对应 git tag，再重新运行；或传入一个尚未发布过的 release_tag（会发布为 prerelease）。"
+              echo "::error::如确需重建：请先在 GitHub 上删除该 release 及对应 git tag，再重新运行；或传入一个尚未发布过的 release_tag。"
               exit 1
             fi
           fi
@@ -178,9 +199,12 @@ jobs:
           echo "base=$base"                           >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag"             >> "$GITHUB_OUTPUT"
           echo "release_exists=$release_exists"       >> "$GITHUB_OUTPUT"
+          echo "is_hotfix=$is_hotfix"                 >> "$GITHUB_OUTPUT"
+          echo "expected_version=$expected_version"   >> "$GITHUB_OUTPUT"
+          echo "asset_tag=$asset_tag"                 >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease"               >> "$GITHUB_OUTPUT"
           echo "skip=$skip"                           >> "$GITHUB_OUTPUT"
-          echo "基座 $base，目标 $tag，发布 tag $release_tag（release 已存在=$release_exists，prerelease=$prerelease，跳过=$skip）"
+          echo "基座 $base，目标 $tag，发布 tag $release_tag（版本=$expected_version，热修=$is_hotfix，release 已存在=$release_exists，prerelease=$prerelease，跳过=$skip）"
 
       - name: Already released
         if: steps.target.outputs.skip == 'true'
@@ -264,11 +288,18 @@ jobs:
 
       - name: Build release APKs
         if: steps.target.outputs.skip != 'true'
+        env:
+          IS_HOTFIX: ${{ steps.target.outputs.is_hotfix }}
+          EXPECTED_VERSION: ${{ steps.target.outputs.expected_version }}
         run: |
           set -o pipefail
+          gradle_args=(:app:assembleRelease -Penable-updater --console=plain)
+          if [ "$IS_HOTFIX" = "true" ]; then
+            gradle_args+=("-Pkmk-version-name=$EXPECTED_VERSION")
+          fi
           for attempt in 1 2 3; do
-            { echo "=== assembleRelease, attempt $attempt ==="; } >> "$RUNNER_TEMP/build-release.log"
-            if ./gradlew :app:assembleRelease -Penable-updater --console=plain 2>&1 | tee -a "$RUNNER_TEMP/build-release.log"; then
+            { echo "=== assembleRelease (${gradle_args[*]}), attempt $attempt ==="; } >> "$RUNNER_TEMP/build-release.log"
+            if ./gradlew "${gradle_args[@]}" 2>&1 | tee -a "$RUNNER_TEMP/build-release.log"; then
               exit 0
             fi
             echo "::warning::assembleRelease 第 $attempt 次失败，重试"
@@ -297,9 +328,9 @@ jobs:
           KMK_KEYSTORE_PASSWORD: ${{ secrets.KMK_KEYSTORE_PASSWORD }}
           KMK_KEY_ALIAS: ${{ secrets.KMK_KEY_ALIAS }}
           KMK_KEY_PASSWORD: ${{ secrets.KMK_KEY_PASSWORD }}
+          ASSET_TAG: ${{ steps.target.outputs.asset_tag }}
         run: |
           set -euo pipefail
-          tag="${{ steps.target.outputs.tag }}"
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           build_tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -n 1)
           echo "build-tools: $build_tools"
@@ -317,7 +348,7 @@ jobs:
               exit 1
             fi
             aligned="$RUNNER_TEMP/app-$abi-aligned.apk"
-            out="dist/Komikku-$abi-$tag.apk"
+            out="dist/Komikku-$abi-$ASSET_TAG.apk"
             "$build_tools/zipalign" -p -f 4 "$src" "$aligned"
             # 密码走环境变量，避免落盘；apksigner 会自动识别 PKCS12
             "$build_tools/apksigner" sign \
@@ -335,6 +366,9 @@ jobs:
 
       - name: Verify the signed APKs
         if: steps.target.outputs.skip != 'true'
+        env:
+          ASSET_TAG: ${{ steps.target.outputs.asset_tag }}
+          EXPECTED_VERSION: ${{ steps.target.outputs.expected_version }}
         run: |
           set -euo pipefail
           tag="${{ steps.target.outputs.tag }}"
@@ -346,7 +380,7 @@ jobs:
 
           # 三个 ABI 缺一不可，避免 assembleRelease 静默少产出时发布残缺版本。
           for abi in universal arm64-v8a armeabi-v7a; do
-            [ -f "dist/Komikku-$abi-$tag.apk" ] || {
+            [ -f "dist/Komikku-$abi-$ASSET_TAG.apk" ] || {
               echo "::error::缺少 ABI=$abi 的已签名 APK，拒绝发布"
               exit 1
             }
@@ -377,14 +411,13 @@ jobs:
             fi
             echo "  OK  内嵌 COMMIT_SHA=$short_sha"
 
-            # 2) versionName 必须与上游 v* tag 的版本号一致。
+            # 2) versionName 必须等于期望版本号（默认发布为上游 tag 版本号，四段式小版本为 release_tag 对应版本号）。
             if [[ "$tag" =~ ^v[0-9] ]]; then
-              expected_version="${tag#v}"
-              if ! grep -q "versionName='$expected_version'" <<< "$badging"; then
-                echo "::error::$apk 的 versionName 与上游 tag 不符（期望 $expected_version）"
+              if ! grep -Fq "versionName='$EXPECTED_VERSION'" <<< "$badging"; then
+                echo "::error::$apk 的 versionName 与期望版本不符（期望 $EXPECTED_VERSION）"
                 exit 1
               fi
-              echo "  OK  versionName=$expected_version"
+              echo "  OK  versionName=$EXPECTED_VERSION"
             fi
 
             echo "dex: $(unzip -l "$apk" | grep -c 'classes.*\.dex' || true)"
@@ -396,6 +429,7 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| Upstream tag | \`$tag\` |"
+            echo "| Version name | \`$EXPECTED_VERSION\` |"
             echo "| Patch base | \`${{ steps.target.outputs.base }}\` |"
             echo "| Built commit | \`$built_sha\`（\`$short_sha\`）|"
             echo "| Build branch | \`build/$release_tag\` |"
@@ -457,14 +491,16 @@ jobs:
       # 方便跨机器复用、离线备份，或将来迁移成 patch-only 仓库。
       - name: Export the patch snapshot
         if: steps.target.outputs.skip != 'true'
+        env:
+          ASSET_TAG: ${{ steps.target.outputs.asset_tag }}
         run: |
           set -euo pipefail
           tag="${{ steps.target.outputs.tag }}"
           mkdir -p "$RUNNER_TEMP/kmk-patches"
           git format-patch "$tag..HEAD" -o "$RUNNER_TEMP/kmk-patches" > /dev/null
-          zip -q -j "dist/Komikku-patches-$tag.zip" "$RUNNER_TEMP"/kmk-patches/*.patch
+          zip -q -j "dist/Komikku-patches-$ASSET_TAG.zip" "$RUNNER_TEMP"/kmk-patches/*.patch
           echo "补丁包内容："
-          unzip -l "dist/Komikku-patches-$tag.zip"
+          unzip -l "dist/Komikku-patches-$ASSET_TAG.zip"
 
       - name: Publish the release
         if: steps.target.outputs.skip != 'true'
@@ -485,10 +521,10 @@ jobs:
         if: steps.target.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSET_TAG: ${{ steps.target.outputs.asset_tag }}
         run: |
           set -euo pipefail
           release_tag="${{ steps.target.outputs.release_tag }}"
-          tag="${{ steps.target.outputs.tag }}"
           built_sha="${{ steps.rebase.outputs.sha }}"
           expected_prerelease="${{ steps.target.outputs.prerelease }}"
 
@@ -509,18 +545,18 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/$release_tag" \
             -o "$RUNNER_TEMP/release.json"
 
-          python3 - "$RUNNER_TEMP/release.json" "$release_tag" "$tag" "$expected_prerelease" <<'PY'
+          python3 - "$RUNNER_TEMP/release.json" "$release_tag" "$ASSET_TAG" "$expected_prerelease" <<'PY'
           import json
           import sys
 
-          path, release_tag, upstream_tag, expected_prerelease = sys.argv[1:5]
+          path, release_tag, asset_tag, expected_prerelease = sys.argv[1:5]
           release = json.load(open(path, encoding='utf-8'))
           names = {asset['name'] for asset in release.get('assets', [])}
           required = {
-              f'Komikku-universal-{upstream_tag}.apk',
-              f'Komikku-arm64-v8a-{upstream_tag}.apk',
-              f'Komikku-armeabi-v7a-{upstream_tag}.apk',
-              f'Komikku-patches-{upstream_tag}.zip',
+              f'Komikku-universal-{asset_tag}.apk',
+              f'Komikku-arm64-v8a-{asset_tag}.apk',
+              f'Komikku-armeabi-v7a-{asset_tag}.apk',
+              f'Komikku-patches-{asset_tag}.zip',
           }
           problems = []
           if release.get('tag_name') != release_tag:

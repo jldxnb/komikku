@@ -40,6 +40,15 @@ android {
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // KMK -->
+        // Allow four-part fork hotfix builds (e.g. -Pkmk-version-name=1.14.3.1) without editing
+        // upstream's versionName line, so future upstream rebases never conflict.
+        providers.gradleProperty("kmk-version-name").orNull
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { versionName = it }
+        // KMK <--
     }
 
     buildTypes {
